@@ -16,8 +16,10 @@
 """Bridge-token (HS256 JWT) verification + the AUDIT_READ gate (§8).
 
 The http_bridge issues HS256 JWTs with claims ``{sub, tenant, roles:{tenant:[...]},
-exp}``. A caller may read a tenant's audit log iff they administer that tenant (a
-member of ``admin_role`` for it) or hold ``system_admin`` — that is AUDIT_READ.
+exp}``. A caller may read a tenant's audit log iff they administer THAT tenant (a
+member of ``admin_role`` in that tenant's own roles), or hold a deployment read
+role from admin_master_control's session — that is AUDIT_READ. ``system_admin``
+from a tenant token confers nothing here (S1).
 Verification is dependency-free (HMAC-SHA256) so the read API needs no PyJWT.
 """
 from __future__ import annotations
@@ -186,22 +188,71 @@ def _console_identity(payload: dict, *, leeway: int, deployment_audience: str,
                     deployment_roles=frozenset(str(r) for r in raw))
 
 
-def has_audit_read(identity: Identity, tenant: str | None, *,
-                   admin_role: str, system_admin_role: str,
-                   deployment_read_roles: tuple = ()) -> bool:
-    """AUDIT_READ: system_admin, a deployment reader, or admin of `tenant`.
+# --- reserved role names ------------------------------------------------------
+#
+# Names a TENANT's directory may never confer. A tenant administrator can create
+# and join groups in their own tenant, so a group called `system_admin` there
+# would otherwise make them break-glass (PLAN_security_and_function_gaps.md S1,
+# verified on dev 2026-11-29: it read every other tenant's audit log here).
+#
+# The same rule as ldap_manager's tenant_access.is_reserved_role_name and the
+# bridge's tenant_roles::isReservedDirectoryRole: the `system_` prefix, plus
+# the names only the doors derive (`tenant_admin`, `erasure_admin`) or only the
+# audit service asserts (`accountability_reader`). Compared as LDAP compares a
+# cn (caseIgnoreMatch): trimmed, inner whitespace collapsed, case-folded.
+RESERVED_ROLE_PREFIX = "system_"
+CORE_ONLY_ROLES = frozenset({"tenant_admin", "erasure_admin", "accountability_reader"})
 
-    ``deployment_read_roles`` is how the deployment tier reads across tenants
-    without holding `system_admin`. That distinction is worth the parameter:
-    `system_admin` is the core's ACL BYPASS — it reads every file in every
-    tenant — while a deployment security role needs to read the audit ledger and
-    nothing else. Handing admin_master_control a system_admin token to fetch
-    incidents would give it the former to get the latter.
+
+def normalise_role_name(name) -> str:
+    """A role name as LDAP would compare it."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+def is_reserved_role_name(name) -> bool:
+    """Whether ``name`` is one a tenant's directory may never confer."""
+    n = normalise_role_name(name)
+    return bool(n) and (n.startswith(RESERVED_ROLE_PREFIX) or n in CORE_ONLY_ROLES)
+
+
+def strip_reserved_roles(roles) -> list:
+    """``roles`` without the reserved names, order kept."""
+    return [r for r in (roles or []) if not is_reserved_role_name(r)]
+
+
+def has_audit_read(identity: Identity, tenant: str | None, *,
+                   admin_role: str, system_admin_role: str = "system_admin",
+                   deployment_read_roles: tuple = ()) -> bool:
+    """AUDIT_READ: a deployment reader (any tenant, or global), or admin of `tenant`.
+
+    TWO ROADS, and only two:
+
+      * the deployment tier — ``deployment_read_roles`` held as DEPLOYMENT roles,
+        which only admin_master_control's forwarded session carries (see
+        verify_jwt). It reads every tenant and the global log (``tenant=None``).
+      * a tenant token — the caller holds ``admin_role`` IN ``tenant`` itself:
+        ``roles_for(tenant)``, never the union of every tenant it belongs to.
+
+    ``system_admin`` from a tenant token is NOT honoured, for any tenant or for
+    none (PLAN_security_and_function_gaps.md S1). Tenant roles are LDAP group
+    names under the tenant's own OU, which that tenant's administrator can
+    create; reserved names are stripped before anything is compared, so a
+    forged `system_admin`, `tenant_admin` or `system_security` group confers
+    nothing here. ``system_admin_role`` is kept in the signature only so
+    existing callers and configuration keep working; it grants nothing.
+
+    `system_admin` is the core's ACL bypass. A deployment security role needs to
+    read the audit ledger and nothing else, which is why the deployment tier has
+    its own roles rather than a system_admin token.
+
+    A blank or whitespace-only ``tenant`` is treated as no tenant (cross-tenant),
+    never as a tenant called "".
     """
-    if system_admin_role in identity.all_roles():
-        return True
+    del system_admin_role  # deliberately not honoured (S1)
     if deployment_read_roles and identity.deployment_roles.intersection(deployment_read_roles):
         return True     # the deployment tier reads every tenant, and global
-    if tenant is None:
-        return False  # a tenant admin may not read the global log
-    return admin_role in identity.roles_for(tenant)
+    if tenant is None or not str(tenant).strip():
+        return False    # a tenant token may not read the global log
+    if is_reserved_role_name(admin_role):
+        return False    # a misconfiguration that would trust a forgeable name
+    return admin_role in strip_reserved_roles(identity.roles_for(tenant))

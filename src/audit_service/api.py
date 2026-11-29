@@ -32,6 +32,7 @@ import dataclasses
 
 from . import auth, db, queries, security
 from . import drain_health
+from .feed_audit import FeedAuditor
 from .config import Config, load_dotenv
 from .engine import RulesEngine
 from . import queue as ack_queue
@@ -177,20 +178,47 @@ def create_app(config: Config | None = None) -> FastAPI:
                                    deployment_read_roles=config.deployment_read_roles):
             raise HTTPException(status_code=403, detail="AUDIT_READ required")
 
-    def audit_the_auditors(action: str, ident: auth.Identity, tenant: str | None, detail: dict) -> None:
+    def _publish_read(actor: str, tenant: str | None, action: str, detail: dict) -> None:
         try:
             if app.state.publisher is None:
                 app.state.publisher = AuditPublisher.from_env()
             app.state.publisher.publish(
-                category="admin", action=action, outcome="ok", actor=ident.user or "unknown",
+                category="admin", action=action, outcome="ok", actor=actor or "unknown",
                 scope=("global" if tenant is None else "tenant"), tenant=tenant,
                 source_iface="rest", detail=detail)
         except Exception:
             log.warning("failed to audit an audit read", exc_info=True)
 
+    def audit_the_auditors(action: str, ident: auth.Identity, tenant: str | None, detail: dict) -> None:
+        _publish_read(ident.user, tenant, action, detail)
+
+    # S9: live-feed polls collapse into one audit_read per (user, tenant) per
+    # 10 minutes — see feed_audit. Pending counts are written on shutdown.
+    app.state.feed_auditor = FeedAuditor(_publish_read, window_s=config.feed_audit_window_s,
+                                         sweep_interval_s=60)
+    app.router.on_shutdown.append(lambda: app.state.feed_auditor.flush_all())
+
     def _filters(actor, target_uid, category, action, outcome, from_ts, to_ts) -> dict:
-        return {"actor": actor, "target_uid": target_uid, "category": category,
-                "action": action, "outcome": outcome, "from_ts": from_ts, "to_ts": to_ts}
+        """The query/export filters, validated before any database work (S8).
+
+        ``from``/``to`` are ISO 8601; a value with no zone is UTC. An
+        unparseable bound, category or outcome is a 400 here, not a 500 from
+        Postgres (or, for export, a stream that dies after its 200).
+        """
+        try:
+            lo = queries.parse_time_bound(from_ts, "from")
+            hi = queries.parse_time_bound(to_ts, "to")
+            filters = {"actor": actor, "target_uid": target_uid, "category": category,
+                       "action": action, "outcome": outcome, "from_ts": lo, "to_ts": hi}
+            queries._build_where(filters)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return filters
+
+    def _detail(filters: dict) -> dict:
+        """The filters as recorded in the audit_read row (JSON-safe)."""
+        return {k: (v.isoformat() if hasattr(v, "isoformat") else v)
+                for k, v in filters.items() if v}
 
     @app.get("/v1/audit/query")
     def query_audit(tenant: str | None = Query(default=None), actor: str | None = None,
@@ -199,10 +227,29 @@ def create_app(config: Config | None = None) -> FastAPI:
                     from_ts: str | None = Query(default=None, alias="from"),
                     to_ts: str | None = Query(default=None, alias="to"),
                     page: int = 0, page_size: int = 100,
+                    feed: str | None = Query(default=None),
                     ident: auth.Identity = Depends(identity)):
+        """One page of a tenant's audit log, newest first.
+
+        ``feed=1`` (or ``true``/``yes``/``on``) marks a live-feed poll (S9):
+        ``audit_read`` rows are left out of the result server-side, and the
+        poll is audited through the FeedAuditor — the first per (user, tenant)
+        as usual with ``feed: true`` in its detail, later ones within 10
+        minutes collapsed into one ``audit_read`` with detail
+        ``{kind: "live_feed", polls, since, until}``. Without ``feed``, every
+        search is audited individually, as before.
+
+        ``from`` / ``to`` (inclusive) are ISO 8601 date-times, e.g.
+        ``2026-11-29T10:15:00Z`` or ``2026-11-29T11:15:00+01:00``. A value
+        with NO zone is read as UTC — send the offset if you mean local time.
+        Unparseable values are 400.
+        """
         require_read(tenant, ident)
         page_size = max(1, min(page_size, config.query_max_page))
         filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
+        is_feed = str(feed or "").strip().lower() in ("1", "true", "yes", "on")
+        if is_feed:
+            filters["exclude_actions"] = ["audit_read"]
         conn = db.connect(config)
         try:
             rows = queries.query(conn, tenant, filters, page=page, page_size=page_size)
@@ -210,7 +257,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         finally:
             conn.close()
-        audit_the_auditors("audit_read", ident, tenant, {k: v for k, v in filters.items() if v})
+        if is_feed:
+            detail = _detail({k: v for k, v in filters.items() if k != "exclude_actions"})
+            app.state.feed_auditor.poll(ident.user or "unknown", tenant,
+                                        {**detail, "page_size": page_size})
+        else:
+            audit_the_auditors("audit_read", ident, tenant, _detail(filters))
         return {"rows": rows, "page": page, "page_size": page_size, "count": len(rows)}
 
     @app.get("/v1/audit/export")
@@ -220,6 +272,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                      from_ts: str | None = Query(default=None, alias="from"),
                      to_ts: str | None = Query(default=None, alias="to"),
                      ident: auth.Identity = Depends(identity)):
+        """NDJSON dump, oldest first. Same filters as /v1/audit/query: ``from`` /
+        ``to`` are ISO 8601, a value with no zone is UTC, junk is 400."""
         require_read(tenant, ident)
         filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
 
@@ -230,7 +284,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             finally:
                 conn.close()
 
-        audit_the_auditors("audit_export", ident, tenant, {k: v for k, v in filters.items() if v})
+        audit_the_auditors("audit_export", ident, tenant, _detail(filters))
         return StreamingResponse(stream(), media_type="application/x-ndjson")
 
     @app.get("/v1/audit/verify")
@@ -258,7 +312,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         """Incidents, optionally across every tenant.
 
         `tenant` omitted means EVERY tenant, which require_read admits only for
-        system_admin or a deployment reader. The extra filters exist for the
+        a deployment reader (admin_master_control's forwarded session). The extra filters exist for the
         deployment tier's aggregated view (§3.4): `audience=deployment` is its
         inbox, `scope=global` is the cross-tenant detections specifically, and
         `order=severity` matters because a page of 100 ordered by time alone can
@@ -432,12 +486,15 @@ def create_app(config: Config | None = None) -> FastAPI:
                  ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         try:
-            Rule.from_dict(body)  # validate the DSL
+            rule = Rule.from_dict(body)  # validate + normalise the DSL (S6)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"invalid rule: {e}")
         store = security.RulesStore(lambda: db.connect(config))
         try:
-            store.upsert_rule(tenant or security.GLOBAL, body)
+            # The PARSED rule, not the raw body: blank "any" fields stored as
+            # null, unknown keys dropped, defaults filled. Storing the body kept
+            # '' and the rule never fired.
+            store.upsert_rule(tenant or security.GLOBAL, dataclasses.asdict(rule))
         finally:
             store.close()
         audit_the_auditors("rule_edit", ident, tenant, {"rule_id": body.get("id")})
@@ -460,21 +517,47 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.post("/v1/security/rules/validate")
     def validate_rule(body: dict, tenant: str | None = Query(default=None),
                       ident: auth.Identity = Depends(identity)):
+        """Replay a rule over the tenant's NEWEST matching events (oldest first).
+
+        Response: ``{would_fire, events_examined, from_ts, to_ts, limit}`` —
+        ``from_ts``/``to_ts`` are the first and last replayed event (ISO 8601,
+        null when none matched), ``limit`` the most events a replay examines
+        (AUDIT_VALIDATE_REPLAY_LIMIT).
+        """
         require_read(tenant, ident)
         try:
             rule = Rule.from_dict(body)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"invalid rule: {e}")
-        filters = {"category": rule.category, "action": rule.action, "outcome": rule.outcome}
+        if rule.is_sequence:
+            # A sequence needs its seal too (credential_guess: login_failure x5
+            # THEN login_success). Filtering on the first action and outcome
+            # never fetched the seal, so every sequence rule validated to 0
+            # (S7). Both actions, no outcome filter: the engine applies the
+            # outcome to the primary itself. action=None (any) fetches every
+            # action in the category.
+            acts = [rule.action, rule.then_action] if rule.action else []
+            filters = {"category": rule.category, "actions": acts}
+        else:
+            filters = {"category": rule.category, "action": rule.action,
+                       "outcome": rule.outcome}
+        limit = max(1, int(config.validate_replay_limit))
         conn = db.connect(config)
         try:
-            events = queries.query_ascending(conn, tenant, filters, limit=5000)
+            events = queries.query_ascending(conn, tenant, filters, limit=limit)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         finally:
             conn.close()
         noop = _Noop()
         eng = RulesEngine([rule], store=noop, notifier=noop, enforcer=noop)
         fired = sum(len(eng.feed({**ev, "tenant": tenant})) for ev in events)
-        return {"would_fire": fired, "events_examined": len(events)}
+        # The span actually replayed: the newest `limit` matching events, so
+        # the page can say "over N events from X to Y" rather than "recent".
+        return {"would_fire": fired, "events_examined": len(events),
+                "from_ts": events[0]["ts"] if events else None,
+                "to_ts": events[-1]["ts"] if events else None,
+                "limit": limit}
 
     # Prometheus scrape endpoint, guarded by the same allowlist as the other
     # monitoring routes. Reports process and per-thread state so a stuck or

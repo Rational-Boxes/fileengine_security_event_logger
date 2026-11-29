@@ -116,3 +116,65 @@ def test_share_rules_ship_within_the_no_auto_disable_policy():
     # unauthenticated door must not be able to disable an account.
     for rid in ("share_link_brute_force", "share_link_denial_burst"):
         assert _rule(rid).response in ("flag", "alert")
+
+
+# ── S6: "any" from the form, and numeric fields ─────────────────────────────
+# PLAN_security_and_function_gaps.md S6. The rule form sends '' for a field left
+# on "any". Kept as '', a blank then_action made a sequence rule waiting for
+# action '' and a blank action/outcome matched nothing: the rule never fired.
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+@pytest.mark.parametrize("field", ["action", "outcome", "then_action", "distinct"])
+def test_blank_optional_fields_mean_any(field, blank):
+    r = Rule.from_dict({"id": "x", "description": "d", "category": "auth", field: blank})
+    assert getattr(r, field) is None
+
+
+def test_a_rule_saved_with_any_fields_fires():
+    r = Rule.from_dict({"id": "x", "description": "d", "category": "auth",
+                        "action": "login_failure", "outcome": "", "then_action": ""})
+    assert not r.is_sequence
+    assert r.matches_primary({"category": "auth", "action": "login_failure", "outcome": "denied"})
+
+
+def test_blank_action_matches_every_action():
+    r = Rule(id="x", description="d", category="auth", action="", outcome=" ")
+    assert r.matches_primary({"category": "auth", "action": "anything", "outcome": "ok"})
+
+
+@pytest.mark.parametrize("field", ["window_s", "threshold"])
+@pytest.mark.parametrize("bad", [0, -1, "", "5", 2.5, None, True, False])
+def test_numeric_fields_must_be_positive_ints(field, bad):
+    with pytest.raises(ValueError, match=field):
+        Rule.from_dict({"id": "x", "description": "d", "category": "auth", field: bad})
+
+
+@pytest.mark.parametrize("bad", [-1, "", "5", 2.5, None, True, False])
+def test_cooldown_must_be_a_whole_number(bad):
+    with pytest.raises(ValueError, match="cooldown_s"):
+        Rule.from_dict({"id": "x", "description": "d", "category": "auth", "cooldown_s": bad})
+
+
+def test_a_zero_cooldown_is_valid_and_means_never_suppress():
+    """0 was always accepted and stored; refusing it now would make the loader
+    skip such a rule silently (rules_for logs and drops a bad definition)."""
+    r = Rule.from_dict({"id": "x", "description": "d", "category": "auth", "cooldown_s": 0})
+    assert r.cooldown_s == 0
+
+
+def test_numeric_fields_accept_positive_ints():
+    r = Rule.from_dict({"id": "x", "description": "d", "category": "auth",
+                        "window_s": 1, "threshold": 1, "cooldown_s": 1})
+    assert (r.window_s, r.threshold, r.cooldown_s) == (1, 1, 1)
+
+
+def test_normalise_definition_only_touches_blank_fields():
+    from audit_service.rules import normalise_definition
+    d = {"id": "x", "description": " keep ", "category": "auth", "action": "",
+         "outcome": "denied", "then_action": "  ", "extra": "kept"}
+    out, changed = normalise_definition(d)
+    assert out == {"id": "x", "description": " keep ", "category": "auth", "action": None,
+                   "outcome": "denied", "then_action": None, "extra": "kept"}
+    assert changed == {"action": ["", None], "then_action": ["  ", None]}
+    again, changed2 = normalise_definition(out)
+    assert again == out and changed2 == {}

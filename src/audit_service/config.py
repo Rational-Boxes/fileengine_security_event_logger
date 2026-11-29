@@ -98,14 +98,23 @@ class Config:
         self.db_statement_timeout_ms = _int("AUDIT_DB_STATEMENT_TIMEOUT_MS", 10000)
 
         # --- Query/export API (§9) — read side, gated by AUDIT_READ ---
-        # AUDIT_READ = tenant admin (a member of the tenant's admin role) or
-        # system_admin, resolved from the http_bridge-issued HS256 JWT.
+        # AUDIT_READ = tenant admin (a member of the tenant's admin role IN that
+        # tenant), resolved from the http_bridge-issued HS256 JWT, or a
+        # deployment read role (below). AUDIT_SYSTEM_ADMIN_ROLE is still read
+        # but confers nothing: system_admin from a tenant token is a name a
+        # tenant can forge (PLAN_security_and_function_gaps.md S1).
         self.jwt_secret = _env("FILEENGINE_JWT_SECRET", "")
         self.admin_role = _env("AUDIT_ADMIN_ROLE", "administrators")
         self.system_admin_role = _env("AUDIT_SYSTEM_ADMIN_ROLE", "system_admin")
         self.api_host = _env("AUDIT_API_HOST", "127.0.0.1")
         self.api_port = _int("AUDIT_API_PORT", 8097)  # 8095/8096 are discussion-mcp/core-mcp
         self.query_max_page = _int("AUDIT_QUERY_MAX_PAGE", 500)
+        # How many of the newest matching events "validate against history"
+        # replays (S7).
+        self.validate_replay_limit = _int("AUDIT_VALIDATE_REPLAY_LIMIT", 5000)
+        # Live-feed polls (feed=1) collapse into one audit_read per user and
+        # tenant per this many seconds (S9).
+        self.feed_audit_window_s = _int("AUDIT_FEED_WINDOW_S", 600)
 
         # --- Telling a deployment administrator (§5) -------------------------
         # The AdminNotifier was a stub that logged a notification it never sent,

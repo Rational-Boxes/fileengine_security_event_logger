@@ -153,3 +153,127 @@ def test_api_validate_against_history(pg_conn, audit_schema):
     assert r.status_code == 200
     body = r.json()
     assert body["events_examined"] == 5 and body["would_fire"] == 1
+
+
+# ── S6: what put_rule stores, and the stored-rules normaliser ───────────────
+
+def test_put_rule_stores_the_normalised_rule(sec):
+    conn, tenant = sec
+    client = _client()
+    hdr = {"Authorization": f"Bearer {_tok(tenant)}"}
+    body = {"id": "any_rule", "description": "d", "category": "auth", "action": "login_failure",
+            "outcome": "", "then_action": "", "window_s": 60, "threshold": 2,
+            "severity": "warn", "response": "flag", "unknown_key": "dropped"}
+    assert client.put(f"/v1/security/rules?tenant={tenant}", json=body, headers=hdr).status_code == 200
+    stored = next(r for r in security.RulesStore(lambda: conn).list_rules(tenant)
+                  if r["rule_id"] == "any_rule")["definition"]
+    assert stored["outcome"] is None and stored["then_action"] is None
+    assert "unknown_key" not in stored
+    assert stored["cooldown_s"] == 300          # the parsed Rule, defaults filled
+
+
+@pytest.mark.parametrize("field,value", [("threshold", 0), ("window_s", ""), ("cooldown_s", -5)])
+def test_put_rule_refuses_bad_numbers_with_400(sec, field, value):
+    _conn, tenant = sec
+    body = {"id": "bad", "description": "d", "category": "auth", field: value}
+    r = _client().put(f"/v1/security/rules?tenant={tenant}", json=body,
+                      headers={"Authorization": f"Bearer {_tok(tenant)}"})
+    assert r.status_code == 400 and field in r.json()["detail"]
+
+
+def _raw_insert(conn, tenant, rid, definition):
+    import json as _json
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO public.security_rules (tenant, rule_id, definition, enabled, updated_at) "
+                    "VALUES (%s,%s,%s::jsonb,true,now())", (tenant, rid, _json.dumps(definition)))
+    conn.commit()
+
+
+def test_normalise_stored_rules_lists_then_applies_idempotently(sec):
+    conn, tenant = sec
+    _raw_insert(conn, tenant, "dead", {"id": "dead", "description": "d", "category": "auth",
+                                       "action": "login_failure", "outcome": "", "then_action": ""})
+    _raw_insert(conn, tenant, "fine", {"id": "fine", "description": "d", "category": "auth",
+                                       "action": "login_failure"})
+    _raw_insert(conn, tenant, "broken", {"id": "broken", "description": "d", "category": "auth",
+                                         "action": "", "threshold": 0})
+
+    listed = [r for r in security.normalise_stored_rules(conn, apply=False, tenant=tenant) if r["tenant"] == tenant]
+    by_id = {r["rule_id"]: r for r in listed}
+    assert set(by_id) == {"dead", "broken"}
+    assert by_id["dead"]["changes"] == {"outcome": ["", None], "then_action": ["", None]}
+    assert by_id["dead"]["error"] is None
+    assert "threshold" in by_id["broken"]["error"]
+    # listing is read-only
+    raw = {r["rule_id"]: r["definition"] for r in security.RulesStore(lambda: conn).list_rules(tenant)}
+    assert raw["dead"]["outcome"] == ""
+
+    applied = [r for r in security.normalise_stored_rules(conn, apply=True, tenant=tenant) if r["tenant"] == tenant]
+    assert {r["rule_id"] for r in applied if r["applied"]} == {"dead"}
+    raw = {r["rule_id"]: r["definition"] for r in security.RulesStore(lambda: conn).list_rules(tenant)}
+    assert raw["dead"]["outcome"] is None and raw["dead"]["then_action"] is None
+    assert raw["broken"]["action"] == ""        # an invalid rule is reported, never rewritten
+
+    again = [r for r in security.normalise_stored_rules(conn, apply=True, tenant=tenant) if r["tenant"] == tenant]
+    assert {r["rule_id"] for r in again} == {"broken"}
+    # scoped: another tenant's rows are not even looked at
+    assert security.normalise_stored_rules(conn, apply=False, tenant=tenant + "_none") == []
+
+
+# ── S7: validate replays the NEWEST rows, and sequence rules see their seal ──
+
+def _seed_auth(conn, tenant, events):
+    from audit_service.envelope import parse_envelope
+    from audit_service.writer import write_batch
+    rows = [parse_envelope({"event_id": str(uuid.uuid4()), "ts": ts, "tenant": tenant,
+                            "category": "auth", "action": action, "outcome": outcome,
+                            "actor": actor}) for ts, action, outcome, actor in events]
+    write_batch(conn, rows, {})
+    conn.commit()
+
+
+def test_validate_credential_guess_sequence_fires(pg_conn, audit_schema):
+    import dataclasses
+    events = [(f"2026-07-10T12:00:0{i}Z", "login_failure", "denied", "mallory") for i in range(5)]
+    events.append(("2026-07-10T12:00:09Z", "login_success", "ok", "mallory"))
+    _seed_auth(pg_conn, audit_schema, events)
+    rule = dataclasses.asdict(next(r for r in rules.default_rules() if r.id == "credential_guess"))
+    r = _client().post(f"/v1/security/rules/validate?tenant={audit_schema}", json=rule,
+                       headers={"Authorization": f"Bearer {_tok(audit_schema)}"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["would_fire"] >= 1
+    assert body["events_examined"] == 6           # both actions fetched, no outcome filter
+    assert body["from_ts"].startswith("2026-07-10T12:00:00")
+    assert body["to_ts"].startswith("2026-07-10T12:00:09")
+
+
+def test_validate_replays_the_newest_events_not_the_oldest(pg_conn, audit_schema):
+    old = [(f"2026-07-01T09:00:0{i}Z", "login_failure", "denied", "old") for i in range(5)]
+    new = [(f"2026-07-10T12:00:0{i}Z", "login_failure", "denied", "new") for i in range(3)]
+    _seed_auth(pg_conn, audit_schema, old + new)
+    cfg = Config()
+    cfg.jwt_secret = SECRET
+    cfg.validate_replay_limit = 3
+    app = create_app(cfg)
+    app.state.publisher = _FakePub()
+    rule = {"id": "bf", "description": "d", "category": "auth", "action": "login_failure",
+            "outcome": "denied", "group_by": "actor", "window_s": 300, "threshold": 3,
+            "severity": "warn", "response": "flag"}
+    r = TestClient(app).post(f"/v1/security/rules/validate?tenant={audit_schema}", json=rule,
+                             headers={"Authorization": f"Bearer {_tok(audit_schema)}"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["events_examined"] == 3 and body["limit"] == 3
+    assert body["from_ts"].startswith("2026-07-10T12:00:00")
+    assert body["to_ts"].startswith("2026-07-10T12:00:02")
+    assert body["would_fire"] == 1                # the 3 newest, all actor "new"
+
+
+def test_validate_with_no_history_reports_an_empty_span(pg_conn, audit_schema):
+    rule = {"id": "bf", "description": "d", "category": "auth", "action": "login_failure",
+            "severity": "warn", "response": "flag"}
+    body = _client().post(f"/v1/security/rules/validate?tenant={audit_schema}", json=rule,
+                          headers={"Authorization": f"Bearer {_tok(audit_schema)}"}).json()
+    assert body == {"would_fire": 0, "events_examined": 0, "from_ts": None, "to_ts": None,
+                    "limit": 5000}

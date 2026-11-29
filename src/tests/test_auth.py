@@ -78,6 +78,9 @@ def test_audit_read_gate():
     assert has_audit_read(admin, "acme", **_KW)          # tenant admin
     assert not has_audit_read(user, "acme", **_KW)       # non-admin
     assert not has_audit_read(admin, "other", **_KW)     # admin of acme, not other
-    assert has_audit_read(sysadmin, "acme", **_KW)       # system_admin bypass
-    assert has_audit_read(sysadmin, None, **_KW)         # global: only system_admin
+    # S1: system_admin from a tenant token is a reserved name a tenant's
+    # directory can forge, so it is never honoured — not for another tenant,
+    # not for the global log. Cross-tenant reads are the deployment tier's.
+    assert not has_audit_read(sysadmin, "acme", **_KW)
+    assert not has_audit_read(sysadmin, None, **_KW)
     assert not has_audit_read(admin, None, **_KW)        # tenant admin cannot read global

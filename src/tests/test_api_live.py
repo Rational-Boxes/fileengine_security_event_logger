@@ -126,3 +126,42 @@ def test_verify_endpoint_ok(pg_conn, audit_schema):
     assert r.status_code == 200
     assert r.json() == {"ok": True, "checked": 4, "first_broken_seq": None, "reason": None,
                         "anchored_at_seq": None}
+
+
+# ── S8: naive bounds are UTC, offsets are honoured ───────────────────────────
+
+@pytest.mark.parametrize("lo,hi", [
+    ("2026-07-10T12:00:02", "2026-07-10T12:00:03"),                  # naive = UTC
+    ("2026-07-10T12:00:02Z", "2026-07-10T12:00:03Z"),
+    ("2026-07-10T14:00:02+02:00", "2026-07-10T14:00:03+02:00"),      # same instants
+])
+def test_query_and_export_bounds_are_utc_instants(pg_conn, audit_schema, lo, hi):
+    _seed(pg_conn, audit_schema, 6)        # 12:00:00 .. 12:00:05 UTC
+    client, _fake = _client()
+    hdr = {"Authorization": f"Bearer {_admin_token(audit_schema)}"}
+    r = client.get("/v1/audit/query", params={"tenant": audit_schema, "from": lo, "to": hi},
+                   headers=hdr)
+    assert r.status_code == 200
+    assert sorted(row["actor"] for row in r.json()["rows"]) == ["u2", "u3"]
+    e = client.get("/v1/audit/export", params={"tenant": audit_schema, "from": lo, "to": hi},
+                   headers=hdr)
+    assert e.status_code == 200
+    assert len([ln for ln in e.text.splitlines() if ln.strip()]) == 2
+
+
+# ── S9: the feed leaves audit_read rows out, in SQL ──────────────────────────
+
+def test_feed_query_excludes_audit_read_rows(pg_conn, audit_schema):
+    _seed(pg_conn, audit_schema, 2)
+    rows = [parse_envelope({"event_id": str(uuid.uuid4()), "ts": "2026-07-10T12:01:00Z",
+                            "tenant": audit_schema, "category": "admin", "action": "audit_read",
+                            "outcome": "ok", "actor": "admin"})]
+    write_batch(pg_conn, rows, {})
+    pg_conn.commit()
+    client, _fake = _client()
+    hdr = {"Authorization": f"Bearer {_admin_token(audit_schema)}"}
+    plain = client.get("/v1/audit/query", params={"tenant": audit_schema}, headers=hdr).json()
+    feed = client.get("/v1/audit/query", params={"tenant": audit_schema, "feed": "1"},
+                      headers=hdr).json()
+    assert plain["count"] == 3
+    assert feed["count"] == 2 and all(r["action"] != "audit_read" for r in feed["rows"])

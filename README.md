@@ -138,11 +138,23 @@ into the ldap_manager admin area) consume this engine + the §9 API.
 
 ## Query/export API (§9)  — `audit-api`
 
-AUDIT_READ-gated (tenant admin via the http_bridge JWT; system_admin bypasses;
-REST only, no MCP). Every read is itself audited.
+AUDIT_READ-gated: a tenant admin (`administrators` in THAT tenant, via the
+http_bridge JWT) reads that tenant only; cross-tenant and global reads come only
+from a deployment read role in admin_master_control's forwarded session.
+`system_admin` (or any reserved name) in a tenant token confers nothing. REST
+only, no MCP. Every read is itself audited.
 
-- `GET /v1/audit/query?tenant=&actor=&category=&…&page=&page_size=` — filtered page
-- `GET /v1/audit/export?…` — streaming NDJSON compliance dump
+- `GET /v1/audit/query?tenant=&actor=&category=&…&from=&to=&page=&page_size=&feed=` — filtered page.
+  `from`/`to` are ISO 8601 (a value with no zone is **UTC**; junk is 400).
+  `feed=1` marks a live-feed poll: `audit_read` rows are excluded, and polls are
+  audited once per user+tenant per 10 min (`AUDIT_FEED_WINDOW_S`) as one
+  `audit_read` `{kind: live_feed, polls, since, until}` (see `feed_audit.py`).
+- `GET /v1/audit/export?…` — streaming NDJSON compliance dump (same `from`/`to` rules)
+- `POST /v1/security/rules/validate?tenant=` — replays the newest
+  `AUDIT_VALIDATE_REPLAY_LIMIT` (5000) matching events; returns
+  `{would_fire, events_examined, from_ts, to_ts, limit}`
+- `audit-rules-normalise [--apply] [--tenant T]` — lists (default, read-only) or
+  fixes stored rules saved with `''` for "any" (S6)
 - `GET /v1/audit/verify?tenant=` — VerifyAuditChain
 
 ## Retention (§7) — `audit-retention` / `audit-archive`
