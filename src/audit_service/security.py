@@ -28,7 +28,7 @@ import json
 import logging
 
 from .engine import Incident, IncidentStore
-from .rules import Rule, default_rules
+from .rules import Rule, default_rules, normalise_definition
 
 log = logging.getLogger("audit_service.security")
 
@@ -332,6 +332,93 @@ class RulesStore:
             self.upsert_rule(tenant, _rule_to_dict(rule))
             added += 1
         return added
+
+
+def normalise_stored_rules(conn, *, apply: bool = False,
+                           tenant: str | None = None) -> list[dict]:
+    """Find (and with ``apply``, fix) stored rules with blank "any" fields. S6.
+
+    The rule form saved '' for a field left on "any", and such a rule never
+    fired. The loader now reads '' as None, so these rules START FIRING the
+    moment the fixed code runs — whether or not this is applied. Listing them
+    first (the default, read-only) tells you which tenants are about to see
+    incidents they never saw before; ``apply`` then rewrites the stored JSON so
+    the table says what the engine does.
+
+    Returns one entry per affected row::
+
+        {"tenant", "rule_id", "changes": {field: [old, new]},
+         "error": str | None, "applied": bool}
+
+    A row that still fails validation after normalisation (``error`` set) is
+    reported and NEVER rewritten: the loader already skips it, and guessing a
+    number for it would invent a rule nobody wrote. Idempotent: a second apply
+    finds nothing to change. ``tenant`` limits it to one scope ('*' is the
+    global defaults); None means every scope.
+    """
+    ensure_tables(conn)
+    with conn.cursor() as cur:
+        if tenant is None:
+            cur.execute("SELECT tenant, rule_id, definition FROM public.security_rules "
+                        "ORDER BY tenant, rule_id")
+        else:
+            cur.execute("SELECT tenant, rule_id, definition FROM public.security_rules "
+                        "WHERE tenant = %s ORDER BY rule_id", (tenant,))
+        rows = cur.fetchall()
+    out = []
+    for row_tenant, rid, definition in rows:
+        definition = definition if isinstance(definition, dict) else {}
+        fixed, changes = normalise_definition(definition)
+        error = None
+        try:
+            Rule.from_dict({**fixed, "id": rid})
+        except Exception as e:  # noqa: BLE001 — reported, not raised
+            error = str(e)
+        if not changes and error is None:
+            continue
+        applied = False
+        if apply and changes and error is None:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE public.security_rules SET definition = %s::jsonb, "
+                            "updated_at = now() WHERE tenant = %s AND rule_id = %s",
+                            (json.dumps(fixed), row_tenant, rid))
+            applied = True
+        out.append({"tenant": row_tenant, "rule_id": rid, "changes": changes,
+                    "error": error, "applied": applied})
+    conn.commit()
+    return out
+
+
+def normalise_main(argv=None) -> int:  # pragma: no cover - thin CLI
+    """`audit-rules-normalise [--apply]` — list (default) or fix S6 rules.
+
+    Prints one JSON object per affected rule, then a summary line. Exit 0 when
+    nothing is invalid, 1 when some row is reported with an error.
+    """
+    import argparse
+
+    from . import db
+    from .config import Config, load_dotenv
+
+    ap = argparse.ArgumentParser(prog="audit-rules-normalise", description=(
+        "List stored security rules with blank 'any' fields (read-only by "
+        "default); --apply rewrites them to null. Rows that are invalid for "
+        "another reason are listed with an error and left alone."))
+    ap.add_argument("--apply", action="store_true", help="rewrite the affected rows")
+    ap.add_argument("--tenant", default=None, help="one scope only ('*' = global defaults)")
+    args = ap.parse_args(argv)
+    load_dotenv()
+    conn = db.connect(Config())
+    try:
+        found = normalise_stored_rules(conn, apply=args.apply, tenant=args.tenant)
+    finally:
+        conn.close()
+    for r in found:
+        print(json.dumps(r))
+    bad = sum(1 for r in found if r["error"])
+    print(json.dumps({"affected": len(found), "applied": sum(r["applied"] for r in found),
+                      "invalid": bad, "mode": "apply" if args.apply else "list"}))
+    return 1 if bad else 0
 
 
 def _rule_to_dict(rule: Rule) -> dict:

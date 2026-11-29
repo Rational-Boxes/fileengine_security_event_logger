@@ -432,12 +432,15 @@ def create_app(config: Config | None = None) -> FastAPI:
                  ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         try:
-            Rule.from_dict(body)  # validate the DSL
+            rule = Rule.from_dict(body)  # validate + normalise the DSL (S6)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"invalid rule: {e}")
         store = security.RulesStore(lambda: db.connect(config))
         try:
-            store.upsert_rule(tenant or security.GLOBAL, body)
+            # The PARSED rule, not the raw body: blank "any" fields stored as
+            # null, unknown keys dropped, defaults filled. Storing the body kept
+            # '' and the rule never fired.
+            store.upsert_rule(tenant or security.GLOBAL, dataclasses.asdict(rule))
         finally:
             store.close()
         audit_the_auditors("rule_edit", ident, tenant, {"rule_id": body.get("id")})

@@ -54,6 +54,37 @@ AUDIENCES = ("tenant", "deployment")
 #: Fields a rule may count DISTINCT values of, instead of counting events.
 DISTINCTS = ("tenant", "actor", "source_addr")
 
+#: Optional match fields where a blank string means "any" (S6). The rule form
+#: sends '' for a field left on "any"; kept as '', a blank then_action made a
+#: sequence rule waiting for action '' and a blank action/outcome matched
+#: nothing — the rule was silently dead.
+OPTIONAL_FIELDS = ("action", "outcome", "then_action", "distinct")
+
+#: Numeric fields, each a whole number of at least 1.
+POSITIVE_INT_FIELDS = ("window_s", "threshold", "cooldown_s")
+
+
+def _blank(v) -> bool:
+    return isinstance(v, str) and not v.strip()
+
+
+def normalise_definition(d: dict) -> tuple[dict, dict]:
+    """A stored/posted rule dict with blank optional fields set to None.
+
+    Returns ``(normalised, changes)`` where ``changes`` maps each field touched
+    to ``[old, new]``. Only blank strings in OPTIONAL_FIELDS are touched;
+    everything else, unknown keys included, is left as it was, so applying it
+    twice changes nothing the second time.
+    """
+    out = dict(d)
+    changes = {}
+    for f in OPTIONAL_FIELDS:
+        if f in out and _blank(out[f]):
+            changes[f] = [out[f], None]
+            out[f] = None
+    return out, changes
+
+
 # Severities at/above this trigger the mandatory admin email (§11).
 SERIOUS = ("serious", "critical")
 
@@ -79,6 +110,14 @@ class Rule:
     distinct: str | None = None      # count distinct values of this field, not events — §3.6
 
     def __post_init__(self):
+        for f in OPTIONAL_FIELDS:
+            if _blank(getattr(self, f)):
+                setattr(self, f, None)
+        for f in POSITIVE_INT_FIELDS:
+            v = getattr(self, f)
+            # bool is an int in Python; True is not a window length.
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{f} must be a whole number of at least 1, not {v!r}")
         if self.severity not in SEVERITIES:
             raise ValueError(f"bad severity: {self.severity!r}")
         if self.response not in RESPONSES:

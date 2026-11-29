@@ -31,6 +31,10 @@ audit-retention = "audit_service.retention:main"
 # Read the archive back: verify the chain end to end, or export a time range.
 audit-archive = "audit_service.archive_cli:main"
 audit-rules = "audit_service.engine:main"
+# S6: list (default, read-only) or --apply the fix for stored rules saved with
+# '' for "any". Run the listing BEFORE deploying: the fixed loader makes those
+# rules start firing whether or not --apply is run.
+audit-rules-normalise = "audit_service.security:normalise_main"
 # The guarantee path for core security records: drains the core's
 # accountability table by cursor, independently of Redis (§4.3).
 audit-accountability = "audit_service.poller:main"
