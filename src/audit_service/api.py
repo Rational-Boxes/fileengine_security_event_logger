@@ -463,21 +463,47 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.post("/v1/security/rules/validate")
     def validate_rule(body: dict, tenant: str | None = Query(default=None),
                       ident: auth.Identity = Depends(identity)):
+        """Replay a rule over the tenant's NEWEST matching events (oldest first).
+
+        Response: ``{would_fire, events_examined, from_ts, to_ts, limit}`` —
+        ``from_ts``/``to_ts`` are the first and last replayed event (ISO 8601,
+        null when none matched), ``limit`` the most events a replay examines
+        (AUDIT_VALIDATE_REPLAY_LIMIT).
+        """
         require_read(tenant, ident)
         try:
             rule = Rule.from_dict(body)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"invalid rule: {e}")
-        filters = {"category": rule.category, "action": rule.action, "outcome": rule.outcome}
+        if rule.is_sequence:
+            # A sequence needs its seal too (credential_guess: login_failure x5
+            # THEN login_success). Filtering on the first action and outcome
+            # never fetched the seal, so every sequence rule validated to 0
+            # (S7). Both actions, no outcome filter: the engine applies the
+            # outcome to the primary itself. action=None (any) fetches every
+            # action in the category.
+            acts = [rule.action, rule.then_action] if rule.action else []
+            filters = {"category": rule.category, "actions": acts}
+        else:
+            filters = {"category": rule.category, "action": rule.action,
+                       "outcome": rule.outcome}
+        limit = max(1, int(config.validate_replay_limit))
         conn = db.connect(config)
         try:
-            events = queries.query_ascending(conn, tenant, filters, limit=5000)
+            events = queries.query_ascending(conn, tenant, filters, limit=limit)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         finally:
             conn.close()
         noop = _Noop()
         eng = RulesEngine([rule], store=noop, notifier=noop, enforcer=noop)
         fired = sum(len(eng.feed({**ev, "tenant": tenant})) for ev in events)
-        return {"would_fire": fired, "events_examined": len(events)}
+        # The span actually replayed: the newest `limit` matching events, so
+        # the page can say "over N events from X to Y" rather than "recent".
+        return {"would_fire": fired, "events_examined": len(events),
+                "from_ts": events[0]["ts"] if events else None,
+                "to_ts": events[-1]["ts"] if events else None,
+                "limit": limit}
 
     # Prometheus scrape endpoint, guarded by the same allowlist as the other
     # monitoring routes. Reports process and per-thread state so a stuck or

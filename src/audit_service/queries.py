@@ -45,6 +45,17 @@ def _build_where(filters: dict) -> tuple[str, list]:
     eq("actor", filters.get("actor"))
     eq("target_uid", filters.get("target_uid"))
     eq("action", filters.get("action"))
+    # Any of several actions — a sequence rule's replay needs its first action
+    # AND its seal (S7). Blank entries mean nothing; an empty list, no filter.
+    actions = [a for a in (filters.get("actions") or []) if a]
+    if actions:
+        clauses.append("action = ANY(%s)")
+        params.append(actions)
+    # Actions to leave out — the live feed must not show its own reads (S9).
+    excluded = [a for a in (filters.get("exclude_actions") or []) if a]
+    if excluded:
+        clauses.append("action <> ALL(%s)")
+        params.append(excluded)
     if filters.get("category"):
         code = codes.CATEGORY.get(filters["category"])
         if code is None:
@@ -98,10 +109,16 @@ def query(conn, tenant: str | None, filters: dict, *, page: int = 0, page_size: 
 
 
 def query_ascending(conn, tenant: str | None, filters: dict, limit: int = 5000) -> list[dict]:
-    """Decoded rows in ascending seq order — used to replay a rule against history
-    (windowing needs chronological order)."""
+    """The NEWEST ``limit`` matching rows, returned in ascending seq order — used
+    to replay a rule against recent history (windowing needs chronological order).
+
+    It used to take the OLDEST ``limit`` rows (``ORDER BY seq LIMIT n``), so on
+    any tenant with more history than the limit, "validate against recent
+    history" replayed the tenant's first days instead (S7).
+    """
     where, params = _build_where(filters)
-    sql = f"SELECT {_COLS} FROM {_parent(tenant)}{where} ORDER BY seq LIMIT %s"
+    sql = (f"SELECT * FROM (SELECT {_COLS} FROM {_parent(tenant)}{where} "
+           f"ORDER BY seq DESC LIMIT %s) AS newest ORDER BY seq")
     with conn.cursor() as cur:
         cur.execute(sql, params + [limit])
         return [_decode(r) for r in cur.fetchall()]

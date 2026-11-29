@@ -109,6 +109,9 @@ class Config:
         self.api_host = _env("AUDIT_API_HOST", "127.0.0.1")
         self.api_port = _int("AUDIT_API_PORT", 8097)  # 8095/8096 are discussion-mcp/core-mcp
         self.query_max_page = _int("AUDIT_QUERY_MAX_PAGE", 500)
+        # How many of the newest matching events "validate against history"
+        # replays (S7).
+        self.validate_replay_limit = _int("AUDIT_VALIDATE_REPLAY_LIMIT", 5000)
 
         # --- Telling a deployment administrator (§5) -------------------------
         # The AdminNotifier was a stub that logged a notification it never sent,
