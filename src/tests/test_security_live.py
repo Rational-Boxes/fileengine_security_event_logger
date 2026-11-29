@@ -62,6 +62,40 @@ def test_incident_store_list_and_ack(sec):
     assert len(security.list_incidents(conn, tenant, status="acknowledged")) == 1
 
 
+def test_record_returns_the_id_and_update_outcome_sets_action_and_detail(sec):
+    # Phase 2 S5 §3: the incident is stored first (its id goes to ldap_manager
+    # as incident_id), then updated with what the enforcer did.
+    conn, tenant = sec
+    store = security.PgIncidentStore(lambda: conn)
+    inc = _incident(tenant)
+    inc.response, inc.action_taken = "auto_disable", "disable_pending"
+    iid = store.record(inc)
+    assert isinstance(iid, int)
+    (row,) = security.list_incidents(conn, tenant)
+    assert row["id"] == iid and row["action_taken"] == "disable_pending" and row["detail"] == {}
+    store.update_outcome(iid, "disabled", {"removed_roles": ["users", "editors"]})
+    (row,) = security.list_incidents(conn, tenant)
+    assert row["action_taken"] == "disabled"
+    assert row["detail"] == {"removed_roles": ["users", "editors"]}
+
+
+def test_record_stores_a_detail_given_up_front(sec):
+    conn, tenant = sec
+    inc = _incident(tenant)
+    inc.detail = {"refusal": "last_administrator"}
+    security.PgIncidentStore(lambda: conn).record(inc)
+    (row,) = security.list_incidents(conn, tenant)
+    assert row["detail"] == {"refusal": "last_administrator"}
+
+
+def test_api_rules_carry_capabilities(sec):
+    _conn, tenant = sec
+    r = _client().get(f"/v1/security/rules?tenant={tenant}",
+                      headers={"Authorization": f"Bearer {_tok(tenant)}"})
+    assert r.status_code == 200
+    assert set(r.json()["capabilities"]) == {"auto_disable"}
+
+
 def test_rules_seed_override_disable_delete(sec):
     conn, tenant = sec
     store = security.RulesStore(lambda: conn)

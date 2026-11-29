@@ -30,7 +30,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 import dataclasses
 
-from . import auth, db, queries, security
+from . import auth, db, enforcer as enforcer_mod, queries, security
 from . import drain_health
 from .feed_audit import FeedAuditor
 from .config import Config, load_dotenv
@@ -42,11 +42,16 @@ from .verify import verify_chain
 
 
 class _Noop:
-    """No-op store/notifier/enforcer for validate-against-history replays."""
+    """No-op store/notifier/enforcer for validate-against-history replays.
+
+    The replay's enforcer removes nobody: a validation that reached a real
+    enforcer would suspend people for history."""
     def record(self, *_a): ...
     def alert(self, *_a): ...
     def notify_admins_mandatory(self, *_a): ...
-    def disable(self, *_a): ...
+
+    def suspend(self, **_k):
+        return enforcer_mod.EnforcementResult(enforcer_mod.UNAVAILABLE, {})
 
 log = logging.getLogger("audit_service.api")
 
@@ -479,7 +484,14 @@ def create_app(config: Config | None = None) -> FastAPI:
             overrides = store.list_rules(tenant) if tenant else []
         finally:
             store.close()
-        return {"effective": effective, "defaults": defaults, "overrides": overrides}
+        # Whether an auto_disable rule actually removes anybody. The rules
+        # engine (audit-rules) is a different process/container from this API,
+        # so this is read from the SAME two variables (AUDIT_ENFORCER_URL,
+        # AUDIT_ENFORCER_SECRET) through the same predicate the engine wires
+        # its enforcer with — the deployment sets them on both containers.
+        caps = {"auto_disable": enforcer_mod.is_configured(config)}
+        return {"effective": effective, "defaults": defaults, "overrides": overrides,
+                "capabilities": caps}
 
     @app.put("/v1/security/rules")
     def put_rule(body: dict, tenant: str | None = Query(default=None),

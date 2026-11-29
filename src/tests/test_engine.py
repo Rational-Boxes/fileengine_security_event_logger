@@ -13,6 +13,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import pytest
+
+from audit_service.enforcer import Enforcer, EnforcementResult
 from audit_service.engine import RulesEngine
 from audit_service.rules import Rule, default_rules
 
@@ -24,6 +27,7 @@ class Fakes:
 
     def record(self, inc):
         self.recorded.append(inc)
+        return len(self.recorded)          # the store's id for it
 
     def alert(self, inc):
         self.alerts.append(inc)
@@ -31,8 +35,9 @@ class Fakes:
     def notify_admins_mandatory(self, inc):
         self.mandatory.append(inc)
 
-    def disable(self, tenant, actor):
-        self.disabled.append((tenant, actor))
+    def suspend(self, *, tenant, subject, reason, incident_id):
+        self.disabled.append((tenant, subject))
+        return EnforcementResult("disabled", {"removed_roles": ["users"]})
 
 
 def _engine(rules):
@@ -104,22 +109,6 @@ def test_sequence_credential_guess():
     assert len(f.mandatory) == 1
 
 
-def test_auto_disable_calls_enforcer():
-    eng, f = _engine([_bf(response="auto_disable", dry_run=False, threshold=3)])
-    for i in range(3):
-        eng.feed(_fail("m", 1000 + i))
-    assert f.disabled == [("acme", "m")]
-    assert f.recorded[0].action_taken == "disabled"
-
-
-def test_dry_run_would_disable_without_enforcing():
-    eng, f = _engine([_bf(response="auto_disable", dry_run=True, threshold=3)])
-    for i in range(3):
-        eng.feed(_fail("m", 1000 + i))
-    assert f.disabled == []
-    assert f.recorded[0].action_taken == "would_disable"
-
-
 def test_serious_flag_still_emails():
     eng, f = _engine([_bf(response="flag", severity="serious", threshold=2)])
     for i in range(2):
@@ -143,3 +132,159 @@ def test_default_pack_detects_brute_force():
     for i in range(5):
         eng.feed(_fail("m", 1000 + i))
     assert any(inc.rule_id == "brute_force_login" for inc in f.recorded)
+
+
+# ── auto_disable (PLAN_security_and_function_gaps.md Phase 2 S5 §3) ─────────
+
+def _reads(**over):
+    """An auto_disable rule the contract permits: actor-grouped, tenant-scoped,
+    not an auth-denied rule."""
+    base = dict(id="exfil", description="A burst of reads", category="access",
+                action="read", outcome="ok", group_by="actor", window_s=300,
+                threshold=3, severity="warn", response="auto_disable")
+    base.update(over)
+    return Rule(**base)
+
+
+def _read(actor, ts, tenant="acme"):
+    return {"category": "access", "action": "read", "outcome": "ok",
+            "actor": actor, "tenant": tenant, "ts": ts}
+
+
+class _Store:
+    def __init__(self, ids=True):
+        self.recorded, self.updates, self._ids = [], [], ids
+
+    def record(self, inc):
+        self.recorded.append((inc.action_taken, dict(inc.detail)))
+        return 77 if self._ids else None
+
+    def update_outcome(self, incident_id, action_taken, detail):
+        self.updates.append((incident_id, action_taken, detail))
+
+
+class _Enf:
+    def __init__(self, result=None, raises=None):
+        self.calls, self.result, self.raises = [], result, raises
+
+    def suspend(self, **kw):
+        self.calls.append(kw)
+        if self.raises:
+            raise self.raises
+        return self.result or EnforcementResult("disabled", {"removed_roles": ["users", "editors"]})
+
+
+class _Notes:
+    def __init__(self):
+        self.seen = []
+
+    def alert(self, inc):
+        self.seen.append(inc.action_taken)
+
+    def notify_admins_mandatory(self, inc):
+        self.seen.append(inc.action_taken)
+
+
+def _fire(rule=None, enforcer=None, store=None, notifier=None):
+    store = store or _Store()
+    eng = RulesEngine([rule or _reads()], store=store, notifier=notifier or _Notes(),
+                      enforcer=enforcer)
+    incs = []
+    for i in range(3):
+        incs += eng.feed(_read("mallory@example.com", 1000 + i))
+    return incs, store
+
+
+def test_auto_disable_suspends_the_group_key_in_the_tenant():
+    e = _Enf()
+    (inc,), store = _fire(enforcer=e)
+    (call,) = e.calls
+    assert call["subject"] == inc.group_key == "mallory@example.com"
+    assert call["tenant"] == "acme"
+    assert call["reason"] == "exfil: A burst of reads"
+    assert call["incident_id"] == "77"           # the stored incident's id
+    assert inc.action_taken == "disabled"
+    assert inc.detail == {"removed_roles": ["users", "editors"]}
+
+
+def test_the_incident_is_recorded_first_then_updated_with_the_outcome():
+    (inc,), store = _fire(enforcer=_Enf())
+    assert store.recorded == [("disable_pending", {})]
+    assert store.updates == [(77, "disabled", {"removed_roles": ["users", "editors"]})]
+
+
+def test_a_store_without_ids_still_enforces_with_a_null_incident_id():
+    e = _Enf()
+    (inc,), store = _fire(enforcer=e, store=_Store(ids=False))
+    assert e.calls[0]["incident_id"] is None
+    assert store.updates == []                   # nothing to update by
+    assert inc.action_taken == "disabled"
+
+
+@pytest.mark.parametrize("result", [
+    EnforcementResult("disable_refused", {"refusal": "last_administrator"}),
+    EnforcementResult("disable_failed", {"error": "http 503"}),
+    EnforcementResult("disable_unavailable", {}),
+])
+def test_the_enforcers_outcome_is_the_incidents(result):
+    (inc,), store = _fire(enforcer=_Enf(result=result))
+    assert inc.action_taken == result.action_taken
+    assert inc.detail == result.detail
+    assert store.updates[0][1:] == (result.action_taken, result.detail)
+
+
+def test_an_enforcer_that_raises_is_disable_failed():
+    (inc,), _ = _fire(enforcer=_Enf(raises=RuntimeError("boom")))
+    assert inc.action_taken == "disable_failed"
+    assert "boom" in inc.detail["error"]
+
+
+def test_no_enforcer_is_disable_unavailable_never_disabled():
+    (inc,), _ = _fire(enforcer=None)
+    assert inc.action_taken == "disable_unavailable"
+
+
+def test_the_default_enforcer_class_is_unavailable():
+    (inc,), _ = _fire(enforcer=Enforcer())
+    assert inc.action_taken == "disable_unavailable"
+
+
+def test_dry_run_would_disable_without_a_call():
+    e = _Enf()
+    (inc,), store = _fire(rule=_reads(dry_run=True), enforcer=e)
+    assert e.calls == []
+    assert inc.action_taken == "would_disable"
+    assert store.recorded == [("would_disable", {})] and store.updates == []
+
+
+def test_the_notifier_sees_the_final_outcome():
+    n = _Notes()
+    _fire(rule=_reads(severity="serious"), enforcer=_Enf(), notifier=n)
+    assert n.seen == ["disabled"]
+
+
+def test_a_rule_mutated_past_validation_is_never_enforced():
+    # Defence in depth: the Rule refuses these shapes, but the engine checks
+    # again before it removes anybody.
+    rule = _reads()
+    object.__setattr__(rule, "group_by", "source_addr")
+    e = _Enf()
+    eng = RulesEngine([rule], store=_Store(), notifier=_Notes(), enforcer=e)
+    incs = []
+    for i in range(3):
+        ev = _read("mallory", 1000 + i)
+        ev["source_addr"] = "1.2.3.4"
+        incs += eng.feed(ev)
+    assert e.calls == []
+    assert incs[0].action_taken == "disable_failed"
+    assert incs[0].detail["error"] == "rule is not enforceable"
+
+
+def test_an_event_without_a_tenant_is_not_enforced():
+    e = _Enf()
+    eng = RulesEngine([_reads()], store=_Store(), notifier=_Notes(), enforcer=e)
+    incs = []
+    for i in range(3):
+        incs += eng.feed(_read("mallory", 1000 + i, tenant=None))
+    assert e.calls == []
+    assert incs[0].action_taken == "disable_failed"

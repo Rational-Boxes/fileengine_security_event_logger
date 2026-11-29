@@ -116,6 +116,21 @@ class Config:
         # tenant per this many seconds (S9).
         self.feed_audit_window_s = _int("AUDIT_FEED_WINDOW_S", 600)
 
+        # --- auto_disable enforcement (PLAN_security_and_function_gaps.md S5) --
+        # ldap_manager's base URL (http://<container>:<port>) and the shared
+        # X-Internal-Auth secret (ldap_manager's SUSPEND_INTERNAL_SECRET, else
+        # its mfa_internal_secret). Both set = enforced. Set on audit-rules
+        # (which calls it) AND audit-api (which reports
+        # capabilities.auto_disable from the same predicate,
+        # enforcer.is_configured). Unset, an auto_disable incident records
+        # disable_unavailable.
+        self.enforcer_url = _env("AUDIT_ENFORCER_URL", "")
+        self.enforcer_secret = _env("AUDIT_ENFORCER_SECRET", "")
+        try:
+            self.enforcer_timeout_s = float(_env("AUDIT_ENFORCER_TIMEOUT_S", "5"))
+        except ValueError:
+            self.enforcer_timeout_s = 5.0
+
         # --- Telling a deployment administrator (§5) -------------------------
         # The AdminNotifier was a stub that logged a notification it never sent,
         # so a deployment could run for a year believing it was covered. With
