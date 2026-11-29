@@ -142,11 +142,24 @@ def test_blank_action_matches_every_action():
     assert r.matches_primary({"category": "auth", "action": "anything", "outcome": "ok"})
 
 
-@pytest.mark.parametrize("field", ["window_s", "threshold", "cooldown_s"])
+@pytest.mark.parametrize("field", ["window_s", "threshold"])
 @pytest.mark.parametrize("bad", [0, -1, "", "5", 2.5, None, True, False])
 def test_numeric_fields_must_be_positive_ints(field, bad):
     with pytest.raises(ValueError, match=field):
         Rule.from_dict({"id": "x", "description": "d", "category": "auth", field: bad})
+
+
+@pytest.mark.parametrize("bad", [-1, "", "5", 2.5, None, True, False])
+def test_cooldown_must_be_a_whole_number(bad):
+    with pytest.raises(ValueError, match="cooldown_s"):
+        Rule.from_dict({"id": "x", "description": "d", "category": "auth", "cooldown_s": bad})
+
+
+def test_a_zero_cooldown_is_valid_and_means_never_suppress():
+    """0 was always accepted and stored; refusing it now would make the loader
+    skip such a rule silently (rules_for logs and drops a bad definition)."""
+    r = Rule.from_dict({"id": "x", "description": "d", "category": "auth", "cooldown_s": 0})
+    assert r.cooldown_s == 0
 
 
 def test_numeric_fields_accept_positive_ints():

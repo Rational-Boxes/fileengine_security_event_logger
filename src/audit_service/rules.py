@@ -60,8 +60,11 @@ DISTINCTS = ("tenant", "actor", "source_addr")
 #: nothing — the rule was silently dead.
 OPTIONAL_FIELDS = ("action", "outcome", "then_action", "distinct")
 
-#: Numeric fields, each a whole number of at least 1.
+#: Numeric fields and the least each may be. A cooldown of 0 means "never
+#: suppress a re-fire"; it was always accepted, so refusing it now would make the
+#: loader drop such a stored rule silently.
 POSITIVE_INT_FIELDS = ("window_s", "threshold", "cooldown_s")
+MIN_INT = {"window_s": 1, "threshold": 1, "cooldown_s": 0}
 
 
 def _blank(v) -> bool:
@@ -116,8 +119,9 @@ class Rule:
         for f in POSITIVE_INT_FIELDS:
             v = getattr(self, f)
             # bool is an int in Python; True is not a window length.
-            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                raise ValueError(f"{f} must be a whole number of at least 1, not {v!r}")
+            least = MIN_INT[f]
+            if isinstance(v, bool) or not isinstance(v, int) or v < least:
+                raise ValueError(f"{f} must be a whole number of at least {least}, not {v!r}")
         if self.severity not in SEVERITIES:
             raise ValueError(f"bad severity: {self.severity!r}")
         if self.response not in RESPONSES:
