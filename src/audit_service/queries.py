@@ -22,6 +22,7 @@ tenant's schema (or public.audit_log_global for the system-admin global view).
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from . import codes
 from .naming import schema_for_tenant
@@ -32,6 +33,29 @@ _COLS = ("seq, ts, category, action, outcome, actor, actor_roles, target_uid, "
 
 def _parent(tenant: str | None) -> str:
     return "audit_log_global" if tenant is None else f'"{schema_for_tenant(tenant)}".audit_log'
+
+
+def parse_time_bound(value, name: str):
+    """A ``from``/``to`` bound as an aware UTC datetime, or None when blank (S8).
+
+    ISO 8601 via ``datetime.fromisoformat``: ``2026-11-29T10:15:00Z``, with an
+    offset (``+01:00``), or a bare date. A value WITHOUT a zone is taken as
+    UTC — never as the database session's or the browser's local time. Anything
+    unparseable raises ValueError naming the parameter, which the API turns
+    into a 400 rather than letting Postgres turn it into a 500.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{name!r} is not an ISO 8601 date-time: {text!r}") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _build_where(filters: dict) -> tuple[str, list]:

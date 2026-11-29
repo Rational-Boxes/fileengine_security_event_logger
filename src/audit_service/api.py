@@ -189,8 +189,26 @@ def create_app(config: Config | None = None) -> FastAPI:
             log.warning("failed to audit an audit read", exc_info=True)
 
     def _filters(actor, target_uid, category, action, outcome, from_ts, to_ts) -> dict:
-        return {"actor": actor, "target_uid": target_uid, "category": category,
-                "action": action, "outcome": outcome, "from_ts": from_ts, "to_ts": to_ts}
+        """The query/export filters, validated before any database work (S8).
+
+        ``from``/``to`` are ISO 8601; a value with no zone is UTC. An
+        unparseable bound, category or outcome is a 400 here, not a 500 from
+        Postgres (or, for export, a stream that dies after its 200).
+        """
+        try:
+            lo = queries.parse_time_bound(from_ts, "from")
+            hi = queries.parse_time_bound(to_ts, "to")
+            filters = {"actor": actor, "target_uid": target_uid, "category": category,
+                       "action": action, "outcome": outcome, "from_ts": lo, "to_ts": hi}
+            queries._build_where(filters)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return filters
+
+    def _detail(filters: dict) -> dict:
+        """The filters as recorded in the audit_read row (JSON-safe)."""
+        return {k: (v.isoformat() if hasattr(v, "isoformat") else v)
+                for k, v in filters.items() if v}
 
     @app.get("/v1/audit/query")
     def query_audit(tenant: str | None = Query(default=None), actor: str | None = None,
@@ -200,6 +218,13 @@ def create_app(config: Config | None = None) -> FastAPI:
                     to_ts: str | None = Query(default=None, alias="to"),
                     page: int = 0, page_size: int = 100,
                     ident: auth.Identity = Depends(identity)):
+        """One page of a tenant's audit log, newest first.
+
+        ``from`` / ``to`` (inclusive) are ISO 8601 date-times, e.g.
+        ``2026-11-29T10:15:00Z`` or ``2026-11-29T11:15:00+01:00``. A value
+        with NO zone is read as UTC — send the offset if you mean local time.
+        Unparseable values are 400.
+        """
         require_read(tenant, ident)
         page_size = max(1, min(page_size, config.query_max_page))
         filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
@@ -210,7 +235,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         finally:
             conn.close()
-        audit_the_auditors("audit_read", ident, tenant, {k: v for k, v in filters.items() if v})
+        audit_the_auditors("audit_read", ident, tenant, _detail(filters))
         return {"rows": rows, "page": page, "page_size": page_size, "count": len(rows)}
 
     @app.get("/v1/audit/export")
@@ -220,6 +245,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                      from_ts: str | None = Query(default=None, alias="from"),
                      to_ts: str | None = Query(default=None, alias="to"),
                      ident: auth.Identity = Depends(identity)):
+        """NDJSON dump, oldest first. Same filters as /v1/audit/query: ``from`` /
+        ``to`` are ISO 8601, a value with no zone is UTC, junk is 400."""
         require_read(tenant, ident)
         filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
 
@@ -230,7 +257,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             finally:
                 conn.close()
 
-        audit_the_auditors("audit_export", ident, tenant, {k: v for k, v in filters.items() if v})
+        audit_the_auditors("audit_export", ident, tenant, _detail(filters))
         return StreamingResponse(stream(), media_type="application/x-ndjson")
 
     @app.get("/v1/audit/verify")
