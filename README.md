@@ -133,7 +133,20 @@ regardless of response mode. The default pack (brute-force login, source-IP
 spray, credential-guess, bulk-exfiltration, mass-delete) ships in flag/alert;
 auto-disable is opt-in. Side effects (incident store, admin email, ldap_manager
 auto-disable) go through injectable interfaces — real implementations are wired
-at deployment. The guided/raw-DSL **rule builder** and the **console** UI (folded
+at deployment.
+
+**auto_disable** (`enforcer.py`) calls ldap_manager `POST /internal/users/suspend`
+for the incident's **group key** in its tenant when `AUDIT_ENFORCER_URL` and
+`AUDIT_ENFORCER_SECRET` are set (on `audit-rules`, and on `audit-api`, which
+reports `capabilities.auto_disable` from the same two variables). The incident
+is stored first (its id is sent as `incident_id`), then updated: `disabled`
+(`detail.removed_roles` = what to re-grant to undo it), `disable_refused`
+(`detail.refusal` = `service_principal` | `last_administrator`), `disable_failed`
+(any other answer or a timeout), `disable_unavailable` (no enforcer — nobody is
+removed), `would_disable` (dry run, no call). A rule may only auto_disable when
+`group_by=actor`, `scope=tenant`, and it is not an auth rule counting denials
+(the actor there is the victim); stored rules breaking that are skipped and
+logged. The guided/raw-DSL **rule builder** and the **console** UI (folded
 into the ldap_manager admin area) consume this engine + the §9 API.
 
 ## Query/export API (§9)  — `audit-api`

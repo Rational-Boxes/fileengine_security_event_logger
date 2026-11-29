@@ -147,6 +147,32 @@ class Rule:
                 f"a global rule must have audience='deployment', not {self.audience!r}")
         if self.distinct is not None and self.is_sequence:
             raise ValueError("a sequence rule cannot also count distinct values")
+        problem = self.auto_disable_problem()
+        if problem:
+            raise ValueError(problem)
+
+    def auto_disable_problem(self) -> str | None:
+        """Why this rule may not remove anybody, or None (Phase 2 S5 §3).
+
+        auto_disable suspends the incident's group key, so the group key must
+        BE a person (group_by=actor) in ONE tenant (scope=tenant). And never
+        for an auth rule that can count denials: the actor of a denied auth
+        event is the account being guessed at — the victim — so enforcing it
+        would hand an attacker a lock-out button. An auth rule with outcome
+        "any" counts denials too, so it is refused as well.
+        """
+        if self.response != "auto_disable":
+            return None
+        if self.group_by != "actor":
+            return (f"auto_disable needs group_by='actor', not {self.group_by!r}: "
+                    "grouped any other way, the person removed would be arbitrary")
+        if self.scope != "tenant":
+            return (f"auto_disable needs scope='tenant', not {self.scope!r}: "
+                    "a person is removed from one workspace")
+        if self.category == "auth" and self.outcome in (None, "denied"):
+            return ("auto_disable is refused for category='auth' with outcome='denied' "
+                    "(or any): the actor of a denied sign-in is the account under attack")
+        return None
 
     @property
     def is_sequence(self) -> bool:

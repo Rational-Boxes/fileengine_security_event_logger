@@ -178,3 +178,64 @@ def test_normalise_definition_only_touches_blank_fields():
     assert changed == {"action": ["", None], "then_action": ["  ", None]}
     again, changed2 = normalise_definition(out)
     assert again == out and changed2 == {}
+
+
+# ── auto_disable constraints (PLAN_security_and_function_gaps.md Phase 2 S5 §3) ──
+
+_AD = dict(id="x", description="d", category="access", action="read", outcome="ok",
+           group_by="actor", response="auto_disable")
+
+
+def test_auto_disable_on_an_actor_grouped_tenant_rule_is_valid():
+    r = Rule(**_AD)
+    assert r.response == "auto_disable"
+
+
+@pytest.mark.parametrize("group_by", ["source_addr", "tenant"])
+def test_auto_disable_needs_group_by_actor(group_by):
+    # Grouped by address or tenant, "the actor" is whoever happened to send
+    # the last event: an arbitrary user.
+    with pytest.raises(ValueError, match="group_by"):
+        Rule(**{**_AD, "group_by": group_by})
+
+
+def test_auto_disable_needs_scope_tenant():
+    with pytest.raises(ValueError, match="scope"):
+        Rule(**{**_AD, "scope": "global", "audience": "deployment"})
+
+
+@pytest.mark.parametrize("action", ["login_failure", None, "share_link_locked"])
+def test_auto_disable_is_refused_for_auth_denied(action):
+    # The actor of a denied auth event is the account being guessed at: the
+    # victim. Disabling it hands an attacker a lock-out button.
+    with pytest.raises(ValueError, match="auth"):
+        Rule(**{**_AD, "category": "auth", "action": action, "outcome": "denied"})
+
+
+def test_auto_disable_on_an_auth_rule_with_any_outcome_is_refused_too():
+    # outcome "any" includes "denied".
+    with pytest.raises(ValueError, match="auth"):
+        Rule(**{**_AD, "category": "auth", "action": None, "outcome": None})
+
+
+def test_auto_disable_on_auth_ok_is_allowed():
+    # A success is the account's own action (e.g. a sequence sealed by
+    # login_success is still refused, because its primary is denied).
+    Rule(**{**_AD, "category": "auth", "action": "token_refresh", "outcome": "ok"})
+
+
+def test_a_sequence_whose_primary_is_auth_denied_is_refused():
+    with pytest.raises(ValueError, match="auth"):
+        Rule(**{**_AD, "category": "auth", "action": "login_failure", "outcome": "denied",
+                "then_action": "login_success"})
+
+
+def test_the_same_shapes_are_fine_for_flag_and_alert():
+    for resp in ("flag", "alert"):
+        Rule(**{**_AD, "response": resp, "group_by": "source_addr"})
+        Rule(**{**_AD, "response": resp, "category": "auth", "outcome": "denied"})
+
+
+def test_from_dict_refuses_an_invalid_auto_disable():
+    with pytest.raises(ValueError):
+        Rule.from_dict({**_AD, "group_by": "tenant"})

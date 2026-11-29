@@ -26,9 +26,11 @@ email, ldap_manager auto-disable) are wired in at deployment.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
+from . import enforcer as _enf
+from .enforcer import Enforcer, EnforcementResult  # noqa: F401 — re-exported
 from .rules import SERIOUS, Rule, default_rules
 from .windows import DistinctWindows, SlidingWindows
 
@@ -48,7 +50,10 @@ class Incident:
     actor: str | None
     last_ts: str
     dry_run: bool
-    action_taken: str          # flagged | alerted | disabled | would_disable | disable_failed
+    # flagged | alerted | would_disable | disabled | disable_refused |
+    # disable_failed | disable_unavailable (Phase 2 S5 §3); disable_pending
+    # only while the enforcer runs.
+    action_taken: str
     description: str
     # §3 / §3.5. `scope` says which windows produced the count, `audience` who
     # may see it. A global incident's count spans tenants, so showing it to one
@@ -60,11 +65,17 @@ class Incident:
     # For a fan-out incident: the distinct values seen. "8 tenants" without
     # naming them leaves the administrator to go and find out which.
     distinct_values: tuple = ()
+    # What the response did, beyond its one word: for auto_disable the
+    # removed_roles (what an administrator re-grants to undo it), the refusal
+    # code, or the error.
+    detail: dict = field(default_factory=dict)
 
 
 class IncidentStore:            # default: log only
-    def record(self, incident: Incident) -> None:
+    def record(self, incident: Incident):
+        """Persist; return the incident's id, or None when there is none."""
         log.info("incident recorded: %s", incident)
+        return None
 
 
 class AdminNotifier:
@@ -85,11 +96,6 @@ class AdminNotifier:
     def notify_admins_mandatory(self, incident: Incident) -> None:
         log.error("NO NOTIFIER WIRED — serious incident %s was recorded and NOT "
                   "sent to any administrator", incident.rule_id)
-
-
-class Enforcer:                 # default: no-op
-    def disable(self, tenant: str | None, actor: str | None) -> None:
-        log.warning("auto-disable requested (no enforcer wired): %s/%s", tenant, actor)
 
 
 def _ev_ts(ev: dict) -> float:
@@ -188,6 +194,27 @@ class RulesEngine:
             return self._fire(rule, ev, key, ts, n, tenant)
         return None
 
+    def _enforce(self, rule: Rule, inc: Incident, incident_id) -> EnforcementResult:
+        """Suspend the incident's GROUP KEY — the actor the rule counted — in
+        its tenant. Never the actor of the last event, which for any other
+        grouping is whoever happened to send it."""
+        if rule.auto_disable_problem() or rule.group_by != "actor" or rule.scope != "tenant":
+            # Rule validation refuses these; this is the check at the point of
+            # removing somebody, in case a rule ever reaches here unvalidated.
+            log.error("auto_disable NOT enforced: rule %s is not enforceable", rule.id)
+            return EnforcementResult(_enf.FAILED, {"error": "rule is not enforceable"})
+        if not inc.tenant:
+            log.error("auto_disable NOT enforced: incident %s has no tenant", rule.id)
+            return EnforcementResult(_enf.FAILED, {"error": "no tenant"})
+        try:
+            return self.enforcer.suspend(
+                tenant=inc.tenant, subject=inc.group_key,
+                reason=f"{rule.id}: {rule.description}",
+                incident_id=None if incident_id is None else str(incident_id))
+        except Exception as e:  # noqa: BLE001
+            log.exception("auto-disable failed for %s/%s", inc.tenant, inc.group_key)
+            return EnforcementResult(_enf.FAILED, {"error": str(e) or type(e).__name__})
+
     def _fire(self, rule: Rule, ev: dict, key: str, ts: float, count: int, tenant,
               *, distinct_values: tuple = ()) -> Incident | None:
         wkey = self._window_key(rule, key, tenant)
@@ -200,16 +227,9 @@ class RulesEngine:
         self._fanout.reset(wkey)
 
         actor = ev.get("actor")
+        enforcing = rule.response == "auto_disable" and not rule.dry_run
         if rule.response == "auto_disable":
-            if rule.dry_run:
-                action_taken = "would_disable"
-            else:
-                try:
-                    self.enforcer.disable(tenant, actor)
-                    action_taken = "disabled"
-                except Exception:
-                    log.exception("auto-disable failed for %s/%s", tenant, actor)
-                    action_taken = "disable_failed"
+            action_taken = _enf.PENDING if enforcing else _enf.WOULD_DISABLE
         elif rule.response == "alert":
             action_taken = "alerted"
         else:
@@ -226,7 +246,19 @@ class RulesEngine:
                        description=rule.description,
                        scope=rule.scope, audience=rule.audience,
                        distinct_values=distinct_values)
-        self.store.record(inc)
+        # Recorded BEFORE enforcing, so ldap_manager's audit record can name
+        # the incident it acted on; then updated with what happened.
+        incident_id = self.store.record(inc)
+        if enforcing:
+            result = self._enforce(rule, inc, incident_id)
+            inc.action_taken, inc.detail = result.action_taken, dict(result.detail)
+            update = getattr(self.store, "update_outcome", None)
+            if incident_id is not None and update is not None:
+                try:
+                    update(incident_id, inc.action_taken, inc.detail)
+                except Exception:
+                    log.exception("could not record the auto_disable outcome for incident %s",
+                                  incident_id)
         if rule.response == "alert":
             try:
                 self.notifier.alert(inc)
@@ -285,9 +317,19 @@ def main() -> None:  # pragma: no cover
 
     from .notifier import from_config as _notifier_from_config
 
+    # auto_disable: ldap_manager's suspend endpoint when AUDIT_ENFORCER_URL and
+    # AUDIT_ENFORCER_SECRET are set; otherwise the default, which removes
+    # nobody and records disable_unavailable (never "disabled").
+    enforcer = _enf.from_config(config)
+    if enforcer.configured:
+        log.info("auto_disable enforced via %r", enforcer)
+    else:
+        log.warning("auto_disable NOT enforced: AUDIT_ENFORCER_URL / AUDIT_ENFORCER_SECRET unset")
+
     engine = RulesEngine(rules_provider=provider,
                          store=PgIncidentStore(lambda: db.connect(config)),
-                         notifier=_notifier_from_config(config))
+                         notifier=_notifier_from_config(config),
+                         enforcer=enforcer)
     source = RedisAuditSource(config)
     source.ensure_group()
     log.info("rules engine — stream=%s group=%s (rules from DB store, incidents -> Postgres)",

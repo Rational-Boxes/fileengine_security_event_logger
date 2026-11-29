@@ -86,6 +86,11 @@ _INCIDENTS_MIGRATIONS = (
     # across every tenant. Without it that view table-scans as incidents pile up.
     "CREATE INDEX IF NOT EXISTS idx_incidents_audience_ts "
     "ON public.security_incidents(audience, ts DESC)",
+    # Phase 2 S5 §3: what a response did beyond its one word — for
+    # auto_disable the removed_roles (what an administrator re-grants to undo
+    # it), the refusal code, or the error.
+    "ALTER TABLE public.security_incidents "
+    "ADD COLUMN IF NOT EXISTS detail JSONB NOT NULL DEFAULT '{}'::jsonb",
 )
 
 _RULES_DDL = """
@@ -147,7 +152,8 @@ class PgIncidentStore(IncidentStore):
             pass
         self._conn = None
 
-    def record(self, inc: Incident) -> None:
+    def record(self, inc: Incident):
+        """Insert; return the new row's id (None when the write failed)."""
         try:
             conn = self._c()
             with conn.cursor() as cur:
@@ -155,8 +161,9 @@ class PgIncidentStore(IncidentStore):
                     "INSERT INTO public.security_incidents "
                     "(tenant, rule_id, group_by, group_key, actor, severity, response, "
                     " match_count, window_s, action_taken, dry_run, description, last_event_ts, "
-                    " scope, audience, distinct_values) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    " scope, audience, distinct_values, detail) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) "
+                    "RETURNING id",
                     (inc.tenant, inc.rule_id, inc.group_by, inc.group_key, inc.actor,
                      inc.severity, inc.response, inc.count, inc.window_s, inc.action_taken,
                      inc.dry_run, inc.description, inc.last_ts,
@@ -165,10 +172,30 @@ class PgIncidentStore(IncidentStore):
                      # that raises here drops the incident entirely.
                      getattr(inc, "scope", "tenant"),
                      getattr(inc, "audience", "tenant"),
-                     list(getattr(inc, "distinct_values", ()) or ())))
+                     list(getattr(inc, "distinct_values", ()) or ()),
+                     json.dumps(getattr(inc, "detail", None) or {})))
+                row = cur.fetchone()
             conn.commit()
+            return row[0] if row else None
         except Exception:
             log.exception("failed to persist incident %s", inc.rule_id)
+            try:
+                self._conn.rollback()
+            except Exception:
+                self._conn = None
+            return None
+
+    def update_outcome(self, incident_id: int, action_taken: str, detail: dict) -> None:
+        """Set what an auto_disable did, after the enforcer has answered."""
+        try:
+            conn = self._c()
+            with conn.cursor() as cur:
+                cur.execute("UPDATE public.security_incidents "
+                            "SET action_taken = %s, detail = %s::jsonb WHERE id = %s",
+                            (action_taken, json.dumps(detail or {}), incident_id))
+            conn.commit()
+        except Exception:
+            log.exception("failed to record the outcome of incident %s", incident_id)
             try:
                 self._conn.rollback()
             except Exception:
@@ -225,19 +252,20 @@ def list_incidents(conn, tenant: str | None, *, status: str | None = None, limit
 
     cols = ("id, ts, tenant, rule_id, group_by, group_key, actor, severity, response, "
             "match_count, window_s, action_taken, dry_run, description, status, "
-            "scope, audience, distinct_values")
+            "scope, audience, distinct_values, detail")
     with conn.cursor() as cur:
         cur.execute(f"SELECT {cols} FROM public.security_incidents{where} {order_sql} LIMIT %s",
                     params + [limit])
         rows = cur.fetchall()
     keys = ["id", "ts", "tenant", "rule_id", "group_by", "group_key", "actor", "severity",
             "response", "match_count", "window_s", "action_taken", "dry_run", "description",
-            "status", "scope", "audience", "distinct_values"]
+            "status", "scope", "audience", "distinct_values", "detail"]
     out = []
     for r in rows:
         d = dict(zip(keys, r))
         d["ts"] = d["ts"].isoformat()
         d["distinct_values"] = list(d.get("distinct_values") or [])
+        d["detail"] = d.get("detail") or {}
         out.append(d)
     return out
 
