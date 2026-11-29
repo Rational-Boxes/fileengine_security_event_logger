@@ -138,8 +138,11 @@ into the ldap_manager admin area) consume this engine + the §9 API.
 
 ## Query/export API (§9)  — `audit-api`
 
-AUDIT_READ-gated (tenant admin via the http_bridge JWT; system_admin bypasses;
-REST only, no MCP). Every read is itself audited.
+AUDIT_READ-gated: a tenant admin (`administrators` in THAT tenant, via the
+http_bridge JWT) reads that tenant only; cross-tenant and global reads come only
+from a deployment read role in admin_master_control's forwarded session.
+`system_admin` (or any reserved name) in a tenant token confers nothing. REST
+only, no MCP. Every read is itself audited.
 
 - `GET /v1/audit/query?tenant=&actor=&category=&…&page=&page_size=` — filtered page
 - `GET /v1/audit/export?…` — streaming NDJSON compliance dump

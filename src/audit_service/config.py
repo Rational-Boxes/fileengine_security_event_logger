@@ -98,8 +98,11 @@ class Config:
         self.db_statement_timeout_ms = _int("AUDIT_DB_STATEMENT_TIMEOUT_MS", 10000)
 
         # --- Query/export API (§9) — read side, gated by AUDIT_READ ---
-        # AUDIT_READ = tenant admin (a member of the tenant's admin role) or
-        # system_admin, resolved from the http_bridge-issued HS256 JWT.
+        # AUDIT_READ = tenant admin (a member of the tenant's admin role IN that
+        # tenant), resolved from the http_bridge-issued HS256 JWT, or a
+        # deployment read role (below). AUDIT_SYSTEM_ADMIN_ROLE is still read
+        # but confers nothing: system_admin from a tenant token is a name a
+        # tenant can forge (PLAN_security_and_function_gaps.md S1).
         self.jwt_secret = _env("FILEENGINE_JWT_SECRET", "")
         self.admin_role = _env("AUDIT_ADMIN_ROLE", "administrators")
         self.system_admin_role = _env("AUDIT_SYSTEM_ADMIN_ROLE", "system_admin")

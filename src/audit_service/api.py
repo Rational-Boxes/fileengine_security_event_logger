@@ -258,7 +258,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         """Incidents, optionally across every tenant.
 
         `tenant` omitted means EVERY tenant, which require_read admits only for
-        system_admin or a deployment reader. The extra filters exist for the
+        a deployment reader (admin_master_control's forwarded session). The extra filters exist for the
         deployment tier's aggregated view (§3.4): `audience=deployment` is its
         inbox, `scope=global` is the cross-tenant detections specifically, and
         `order=severity` matters because a page of 100 ordered by time alone can
