@@ -147,3 +147,21 @@ def test_query_and_export_bounds_are_utc_instants(pg_conn, audit_schema, lo, hi)
                    headers=hdr)
     assert e.status_code == 200
     assert len([ln for ln in e.text.splitlines() if ln.strip()]) == 2
+
+
+# ── S9: the feed leaves audit_read rows out, in SQL ──────────────────────────
+
+def test_feed_query_excludes_audit_read_rows(pg_conn, audit_schema):
+    _seed(pg_conn, audit_schema, 2)
+    rows = [parse_envelope({"event_id": str(uuid.uuid4()), "ts": "2026-07-10T12:01:00Z",
+                            "tenant": audit_schema, "category": "admin", "action": "audit_read",
+                            "outcome": "ok", "actor": "admin"})]
+    write_batch(pg_conn, rows, {})
+    pg_conn.commit()
+    client, _fake = _client()
+    hdr = {"Authorization": f"Bearer {_admin_token(audit_schema)}"}
+    plain = client.get("/v1/audit/query", params={"tenant": audit_schema}, headers=hdr).json()
+    feed = client.get("/v1/audit/query", params={"tenant": audit_schema, "feed": "1"},
+                      headers=hdr).json()
+    assert plain["count"] == 3
+    assert feed["count"] == 2 and all(r["action"] != "audit_read" for r in feed["rows"])

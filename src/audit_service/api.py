@@ -32,6 +32,7 @@ import dataclasses
 
 from . import auth, db, queries, security
 from . import drain_health
+from .feed_audit import FeedAuditor
 from .config import Config, load_dotenv
 from .engine import RulesEngine
 from . import queue as ack_queue
@@ -177,16 +178,25 @@ def create_app(config: Config | None = None) -> FastAPI:
                                    deployment_read_roles=config.deployment_read_roles):
             raise HTTPException(status_code=403, detail="AUDIT_READ required")
 
-    def audit_the_auditors(action: str, ident: auth.Identity, tenant: str | None, detail: dict) -> None:
+    def _publish_read(actor: str, tenant: str | None, action: str, detail: dict) -> None:
         try:
             if app.state.publisher is None:
                 app.state.publisher = AuditPublisher.from_env()
             app.state.publisher.publish(
-                category="admin", action=action, outcome="ok", actor=ident.user or "unknown",
+                category="admin", action=action, outcome="ok", actor=actor or "unknown",
                 scope=("global" if tenant is None else "tenant"), tenant=tenant,
                 source_iface="rest", detail=detail)
         except Exception:
             log.warning("failed to audit an audit read", exc_info=True)
+
+    def audit_the_auditors(action: str, ident: auth.Identity, tenant: str | None, detail: dict) -> None:
+        _publish_read(ident.user, tenant, action, detail)
+
+    # S9: live-feed polls collapse into one audit_read per (user, tenant) per
+    # 10 minutes — see feed_audit. Pending counts are written on shutdown.
+    app.state.feed_auditor = FeedAuditor(_publish_read, window_s=config.feed_audit_window_s,
+                                         sweep_interval_s=60)
+    app.router.on_shutdown.append(lambda: app.state.feed_auditor.flush_all())
 
     def _filters(actor, target_uid, category, action, outcome, from_ts, to_ts) -> dict:
         """The query/export filters, validated before any database work (S8).
@@ -217,8 +227,17 @@ def create_app(config: Config | None = None) -> FastAPI:
                     from_ts: str | None = Query(default=None, alias="from"),
                     to_ts: str | None = Query(default=None, alias="to"),
                     page: int = 0, page_size: int = 100,
+                    feed: str | None = Query(default=None),
                     ident: auth.Identity = Depends(identity)):
         """One page of a tenant's audit log, newest first.
+
+        ``feed=1`` (or ``true``/``yes``/``on``) marks a live-feed poll (S9):
+        ``audit_read`` rows are left out of the result server-side, and the
+        poll is audited through the FeedAuditor — the first per (user, tenant)
+        as usual with ``feed: true`` in its detail, later ones within 10
+        minutes collapsed into one ``audit_read`` with detail
+        ``{kind: "live_feed", polls, since, until}``. Without ``feed``, every
+        search is audited individually, as before.
 
         ``from`` / ``to`` (inclusive) are ISO 8601 date-times, e.g.
         ``2026-11-29T10:15:00Z`` or ``2026-11-29T11:15:00+01:00``. A value
@@ -228,6 +247,9 @@ def create_app(config: Config | None = None) -> FastAPI:
         require_read(tenant, ident)
         page_size = max(1, min(page_size, config.query_max_page))
         filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
+        is_feed = str(feed or "").strip().lower() in ("1", "true", "yes", "on")
+        if is_feed:
+            filters["exclude_actions"] = ["audit_read"]
         conn = db.connect(config)
         try:
             rows = queries.query(conn, tenant, filters, page=page, page_size=page_size)
@@ -235,7 +257,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         finally:
             conn.close()
-        audit_the_auditors("audit_read", ident, tenant, _detail(filters))
+        if is_feed:
+            detail = _detail({k: v for k, v in filters.items() if k != "exclude_actions"})
+            app.state.feed_auditor.poll(ident.user or "unknown", tenant,
+                                        {**detail, "page_size": page_size})
+        else:
+            audit_the_auditors("audit_read", ident, tenant, _detail(filters))
         return {"rows": rows, "page": page, "page_size": page_size, "count": len(rows)}
 
     @app.get("/v1/audit/export")

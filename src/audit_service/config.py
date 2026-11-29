@@ -112,6 +112,9 @@ class Config:
         # How many of the newest matching events "validate against history"
         # replays (S7).
         self.validate_replay_limit = _int("AUDIT_VALIDATE_REPLAY_LIMIT", 5000)
+        # Live-feed polls (feed=1) collapse into one audit_read per user and
+        # tenant per this many seconds (S9).
+        self.feed_audit_window_s = _int("AUDIT_FEED_WINDOW_S", 600)
 
         # --- Telling a deployment administrator (§5) -------------------------
         # The AdminNotifier was a stub that logged a notification it never sent,
