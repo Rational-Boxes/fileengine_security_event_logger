@@ -68,6 +68,8 @@ def _build_where(filters: dict) -> tuple[str, list]:
 
     eq("actor", filters.get("actor"))
     eq("target_uid", filters.get("target_uid"))
+    # An incident grouped by source address (F16) is followed by this.
+    eq("source_addr", filters.get("source_addr"))
     eq("action", filters.get("action"))
     # Any of several actions — a sequence rule's replay needs its first action
     # AND its seal (S7). Blank entries mean nothing; an empty list, no filter.
