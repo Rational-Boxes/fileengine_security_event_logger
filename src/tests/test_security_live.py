@@ -311,3 +311,68 @@ def test_validate_with_no_history_reports_an_empty_span(pg_conn, audit_schema):
                           headers={"Authorization": f"Bearer {_tok(audit_schema)}"}).json()
     assert body == {"would_fire": 0, "events_examined": 0, "from_ts": None, "to_ts": None,
                     "limit": 5000}
+
+
+# ── F14: a switched-off rule stays listed; resetting a built-in is not a 404 ──
+
+_BF = {"id": "brute_force_login", "description": "d", "category": "auth", "action": "login_failure",
+       "outcome": "denied", "group_by": "actor", "window_s": 300, "threshold": 2,
+       "severity": "serious", "response": "alert"}
+
+
+def _listed(client, tenant, hdr):
+    return {x["rule"]["id"]: x for x in
+            client.get(f"/v1/security/rules?tenant={tenant}", headers=hdr).json()["listed"]}
+
+
+def test_a_switched_off_rule_is_still_listed_as_off(sec):
+    _conn, tenant = sec
+    client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
+    assert client.put(f"/v1/security/rules?tenant={tenant}", json={**_BF, "enabled": False},
+                      headers=hdr).status_code == 200
+    body = client.get(f"/v1/security/rules?tenant={tenant}", headers=hdr).json()
+    assert not any(x["id"] == "brute_force_login" for x in body["effective"])   # the engine skips it
+    row = {x["rule"]["id"]: x for x in body["listed"]}["brute_force_login"]
+    assert row["enabled"] is False and row["origin"] == "override"
+    # ...and switching it back on works from the same row.
+    assert client.put(f"/v1/security/rules?tenant={tenant}", json={**_BF, "enabled": True},
+                      headers=hdr).status_code == 200
+    assert _listed(client, tenant, hdr)["brute_force_login"]["enabled"] is True
+
+
+def test_every_rule_says_where_it_came_from(sec):
+    _conn, tenant = sec
+    client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
+    custom = {**_BF, "id": f"custom_{uuid.uuid4().hex[:6]}"}
+    client.put(f"/v1/security/rules?tenant={tenant}", json=_BF, headers=hdr)
+    client.put(f"/v1/security/rules?tenant={tenant}", json=custom, headers=hdr)
+    listed = _listed(client, tenant, hdr)
+    assert listed["brute_force_login"]["origin"] == "override"
+    assert listed[custom["id"]]["origin"] == "custom"
+    assert listed["mass_delete"]["origin"] == "builtin"
+    assert len(listed) == len({r.id for r in rules.default_rules()} | {custom["id"]})
+
+
+def test_resetting_an_override_returns_to_the_built_in(sec):
+    _conn, tenant = sec
+    client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
+    client.put(f"/v1/security/rules?tenant={tenant}", json=_BF, headers=hdr)
+    assert client.delete(f"/v1/security/rules/brute_force_login?tenant={tenant}",
+                         headers=hdr).status_code == 200
+    assert _listed(client, tenant, hdr)["brute_force_login"]["origin"] == "builtin"
+
+
+def test_resetting_an_untouched_built_in_is_409_not_404(sec):
+    _conn, tenant = sec
+    client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
+    client.get(f"/v1/security/rules?tenant={tenant}", headers=hdr)   # seeds the defaults
+    r = client.delete(f"/v1/security/rules/mass_delete?tenant={tenant}", headers=hdr)
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "builtin_unchanged"
+
+
+def test_deleting_an_unknown_rule_is_still_404(sec):
+    _conn, tenant = sec
+    client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
+    assert client.delete(f"/v1/security/rules/no_such_rule?tenant={tenant}",
+                         headers=hdr).status_code == 404

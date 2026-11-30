@@ -24,6 +24,7 @@ AUDIT_READ-gated security API.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 
@@ -329,6 +330,43 @@ class RulesStore:
             except Exception:
                 log.exception("bad rule definition for %s", rid)
         return rules
+
+    def listing(self, tenant: str | None) -> list[dict]:
+        """Every rule an administrator manages, switched on or off (F14).
+
+        ``rules_for`` is what the ENGINE runs, so it drops disabled rules; built
+        on that, the page lost a rule the moment it was switched off, with no way
+        to switch it back on. Each entry is ``{"rule", "enabled", "origin"}``:
+        ``builtin`` (the default, untouched), ``override`` (this tenant's own
+        version of a default) or ``custom`` (this tenant's own rule).
+        """
+        scopes = [GLOBAL] if tenant is None else [GLOBAL, tenant]
+        rows: dict[str, dict] = {}
+        with self._c().cursor() as cur:
+            cur.execute("SELECT tenant, rule_id, definition, enabled FROM public.security_rules "
+                        "WHERE tenant = ANY(%s)", (scopes,))
+            for t, rid, definition, enabled in cur.fetchall():
+                r = rows.setdefault(rid, {})
+                r["global" if t == GLOBAL else "own"] = (definition, enabled)
+        out = []
+        for rid in sorted(rows):
+            r = rows[rid]
+            definition, enabled = r.get("own") or r["global"]
+            origin = ("builtin" if "own" not in r or tenant is None
+                      else "override" if "global" in r else "custom")
+            try:
+                rule = dataclasses.asdict(Rule.from_dict({**definition, "id": rid}))
+            except Exception:
+                log.exception("bad rule definition for %s", rid)
+                continue
+            out.append({"rule": rule, "enabled": bool(enabled), "origin": origin})
+        return out
+
+    def has_rule(self, tenant: str, rule_id: str) -> bool:
+        with self._c().cursor() as cur:
+            cur.execute("SELECT 1 FROM public.security_rules WHERE tenant = %s AND rule_id = %s",
+                        (tenant, rule_id))
+            return cur.fetchone() is not None
 
     def upsert_rule(self, tenant: str, rule: dict) -> None:
         rid = rule["id"]
