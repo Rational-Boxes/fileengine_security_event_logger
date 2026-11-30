@@ -376,3 +376,39 @@ def test_deleting_an_unknown_rule_is_still_404(sec):
     client, hdr = _client(), {"Authorization": f"Bearer {_tok(tenant)}"}
     assert client.delete(f"/v1/security/rules/no_such_rule?tenant={tenant}",
                          headers=hdr).status_code == 404
+
+
+# ── F16: an incident grouped by source address finds its own events ───────────
+
+def _seed_from(conn, tenant, events):
+    from audit_service.envelope import parse_envelope
+    from audit_service.writer import write_batch
+    rows = [parse_envelope({"event_id": str(uuid.uuid4()), "ts": ts, "tenant": tenant,
+                            "category": "auth", "action": "login_failure", "outcome": "denied",
+                            "actor": actor, "source_addr": addr}) for ts, actor, addr in events]
+    write_batch(conn, rows, {})
+    conn.commit()
+
+
+def test_the_audit_query_filters_by_source_address(pg_conn, audit_schema):
+    _seed_from(pg_conn, audit_schema, [
+        ("2026-07-10T12:00:01Z", "a", "203.0.113.9"),
+        ("2026-07-10T12:00:02Z", "b", "203.0.113.9"),
+        ("2026-07-10T12:00:03Z", "c", "198.51.100.4"),
+    ])
+    hdr = {"Authorization": f"Bearer {_tok(audit_schema)}"}
+    r = _client().get(f"/v1/audit/query?tenant={audit_schema}&source_addr=203.0.113.9", headers=hdr)
+    assert r.status_code == 200, r.text
+    assert sorted(x["actor"] for x in r.json()["rows"]) == ["a", "b"]
+
+
+def test_the_export_takes_the_same_source_address_filter(pg_conn, audit_schema):
+    _seed_from(pg_conn, audit_schema, [
+        ("2026-07-10T12:00:01Z", "a", "203.0.113.9"),
+        ("2026-07-10T12:00:03Z", "c", "198.51.100.4"),
+    ])
+    hdr = {"Authorization": f"Bearer {_tok(audit_schema)}"}
+    r = _client().get(f"/v1/audit/export?tenant={audit_schema}&source_addr=198.51.100.4", headers=hdr)
+    assert r.status_code == 200
+    lines = [ln for ln in r.text.splitlines() if ln.strip()]
+    assert len(lines) == 1 and '"c"' in lines[0]

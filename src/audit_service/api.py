@@ -203,7 +203,8 @@ def create_app(config: Config | None = None) -> FastAPI:
                                          sweep_interval_s=60)
     app.router.on_shutdown.append(lambda: app.state.feed_auditor.flush_all())
 
-    def _filters(actor, target_uid, category, action, outcome, from_ts, to_ts) -> dict:
+    def _filters(actor, target_uid, category, action, outcome, from_ts, to_ts,
+                 source_addr=None) -> dict:
         """The query/export filters, validated before any database work (S8).
 
         ``from``/``to`` are ISO 8601; a value with no zone is UTC. An
@@ -214,7 +215,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             lo = queries.parse_time_bound(from_ts, "from")
             hi = queries.parse_time_bound(to_ts, "to")
             filters = {"actor": actor, "target_uid": target_uid, "category": category,
-                       "action": action, "outcome": outcome, "from_ts": lo, "to_ts": hi}
+                       "action": action, "outcome": outcome, "from_ts": lo, "to_ts": hi,
+                       "source_addr": (source_addr or "").strip() or None}
             queries._build_where(filters)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -227,6 +229,7 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.get("/v1/audit/query")
     def query_audit(tenant: str | None = Query(default=None), actor: str | None = None,
+                    source_addr: str | None = None,
                     target_uid: str | None = None, category: str | None = None,
                     action: str | None = None, outcome: str | None = None,
                     from_ts: str | None = Query(default=None, alias="from"),
@@ -251,7 +254,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         """
         require_read(tenant, ident)
         page_size = max(1, min(page_size, config.query_max_page))
-        filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
+        filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts,
+                           source_addr)
         is_feed = str(feed or "").strip().lower() in ("1", "true", "yes", "on")
         if is_feed:
             filters["exclude_actions"] = ["audit_read"]
@@ -272,6 +276,7 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     @app.get("/v1/audit/export")
     def export_audit(tenant: str | None = Query(default=None), actor: str | None = None,
+                    source_addr: str | None = None,
                      target_uid: str | None = None, category: str | None = None,
                      action: str | None = None, outcome: str | None = None,
                      from_ts: str | None = Query(default=None, alias="from"),
@@ -280,7 +285,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         """NDJSON dump, oldest first. Same filters as /v1/audit/query: ``from`` /
         ``to`` are ISO 8601, a value with no zone is UTC, junk is 400."""
         require_read(tenant, ident)
-        filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts)
+        filters = _filters(actor, target_uid, category, action, outcome, from_ts, to_ts,
+                           source_addr)
 
         def stream():
             conn = db.connect(config)
