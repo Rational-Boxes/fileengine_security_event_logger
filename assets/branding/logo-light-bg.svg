@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none" stroke="#1b2a3a" stroke-linecap="round" stroke-linejoin="round">
+  <title>FileEngine</title>
+  <!-- Line-art mark: an art-deco streamliner from a low, dramatic angle, framed by a
+       file-folder outline. Vanishing point sits off-frame at (560,290). Single colour; see VARIANTS below. -->
+  <defs>
+    <path id="folder" d="M40 132 V416 Q40 440 64 440 H448 Q472 440 472 416 V146 Q472 122 448 122 H238 L210 86 Q204 78 192 78 H64 Q40 78 40 102 Z"/>
+    <clipPath id="inside"><use href="#folder"/></clipPath>
+    <!-- below the body side: where the running gear shows -->
+    <clipPath id="below"><path d="M270 326 L560 290 V520 H270 Z"/></clipPath>
+    <!-- locomotive silhouette: knocks background lines out behind it -->
+    <mask id="behind" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#fff" stroke="none"/>
+      <g fill="#000" stroke="#000">
+        <path stroke-width="18" d="M96 388 V240 C96 180 136 140 183 140 C214 140 236 150 243 160 L560 290 L270 326 L270 388 L252 408 H114 Z"/>
+        <ellipse stroke-width="10" cx="288.5" cy="394.9" rx="9.3" ry="20.6"/>
+        <ellipse stroke-width="10" cx="311.8" cy="385.9" rx="7.7" ry="18.8"/>
+        <ellipse stroke-width="10" cx="336.9" cy="350.8" rx="15.7" ry="42.3"/>
+        <ellipse stroke-width="10" cx="365.5" cy="343" rx="11.9" ry="36.9"/>
+        <ellipse stroke-width="10" cx="387.6" cy="337" rx="9.3" ry="32.7"/>
+        <ellipse stroke-width="10" cx="405.9" cy="345.1" rx="4.1" ry="16.1"/>
+        <path stroke-width="10" d="M281.4 351.5 L314.6 344.2 L314.6 367.8 L281.4 378.4 Z"/>
+      </g>
+    </mask>
+  </defs>
+
+  <g clip-path="url(#inside)">
+    <!-- sunburst, horizon, rails: everything runs to the vanishing point -->
+    <g mask="url(#behind)">
+      <path stroke-width="3" d="M560 290 L20 70 M560 290 L130 40 M560 290 L250 40 M560 290 L370 40 M560 290 L470 40 M560 290 L20 175 M560 290 L20 235"/>
+      <path stroke-width="5" d="M20 290 H500"/>
+      <path stroke-width="5" d="M560 290 L110 440 M560 290 L235.4 440"/>
+    </g>
+
+    <!-- locomotive -->
+    <g stroke-width="6">
+      <!-- running gear: leading truck, cylinder, three drivers with coupling and main rods, trailing truck -->
+      <g clip-path="url(#below)">
+        <ellipse stroke-width="5" cx="288.5" cy="394.9" rx="9.3" ry="20.6"/>
+        <ellipse stroke-width="3" cx="288.5" cy="394.9" rx="2.2" ry="4.9"/>
+        <ellipse stroke-width="5" cx="311.8" cy="385.9" rx="7.7" ry="18.8"/>
+        <ellipse stroke-width="3" cx="311.8" cy="385.9" rx="1.9" ry="4.5"/>
+        <ellipse stroke-width="5" cx="336.9" cy="350.8" rx="15.7" ry="42.3"/>
+        <ellipse stroke-width="3" cx="336.9" cy="350.8" rx="12.2" ry="33"/>
+        <ellipse stroke-width="3" cx="336.9" cy="350.8" rx="3.8" ry="10.2"/>
+        <ellipse stroke-width="5" cx="365.5" cy="343" rx="11.9" ry="36.9"/>
+        <ellipse stroke-width="3" cx="365.5" cy="343" rx="9.3" ry="28.8"/>
+        <ellipse stroke-width="3" cx="365.5" cy="343" rx="2.9" ry="8.9"/>
+        <ellipse stroke-width="5" cx="387.6" cy="337" rx="9.3" ry="32.7"/>
+        <ellipse stroke-width="3" cx="387.6" cy="337" rx="7.3" ry="25.5"/>
+        <ellipse stroke-width="3" cx="387.6" cy="337" rx="2.2" ry="7.8"/>
+        <ellipse stroke-width="5" cx="405.9" cy="345.1" rx="4.1" ry="16.1"/>
+        <ellipse stroke-width="3" cx="405.9" cy="345.1" rx="1" ry="3.9"/>
+        <path stroke-width="5" d="M281.4 351.5 L314.6 344.2 L314.6 367.8 L281.4 378.4 Z"/>
+        <path stroke-width="3" d="M314.6 350.9 L328.8 347.4 M314.6 362.8 L328.8 358.6"/>
+        <path stroke-width="6" d="M343 362.9 L391.2 346.7"/>
+        <path stroke-width="5" d="M325.4 353.9 L370.1 353.8"/>
+        <circle stroke-width="3" cx="343" cy="362.9" r="3.5"/>
+        <circle stroke-width="3" cx="370.1" cy="353.8" r="3.5"/>
+        <circle stroke-width="3" cx="391.2" cy="346.7" r="3.5"/>
+        <circle stroke-width="3" cx="325.4" cy="353.9" r="3.5"/>
+      </g>
+      <!-- body side, running off past the folder edge -->
+      <path d="M243 160 L560 290 M270 240 L560 290"/>
+      <path stroke-width="4" d="M318.3 256.7 L341.5 259.9 L341.5 279.5 L318.3 278.3 Z M355.5 261.8 L370.1 263.8 L370.1 280.8 L355.5 280.1 Z"/>
+      <!-- chevron speed-stripes wrapping from nose onto the side; the lowest is the skirt edge -->
+      <path d="M96 286 L183 310 L270 286 L560 290"/>
+      <path d="M96 306 L183 330 L270 306 L560 290"/>
+      <path d="M96 326 L183 350 L270 326 L560 290"/>
+      <!-- nose -->
+      <path d="M96 388 V240 C96 180 136 140 183 140 C230 140 270 180 270 240 V388 Z"/>
+      <!-- pilot -->
+      <path d="M96 388 L114 408 H252 L270 388"/>
+      <!-- centre fin and headlight -->
+      <path d="M183 140 V181"/>
+      <circle cx="183" cy="205" r="24"/>
+      <circle cx="183" cy="205" r="11"/>
+      <!-- grille slots -->
+      <path stroke-width="4" d="M124 244 V268 M144 244 V268 M222 244 V268 M242 244 V268"/>
+      <!-- lower nose louvres -->
+      <path stroke-width="4" d="M128 366 H238"/>
+    </g>
+  </g>
+
+  <!-- folder frame -->
+  <use href="#folder" stroke-width="10"/>
+</svg>
