@@ -176,6 +176,24 @@ CASES = [
          "BUG-A9: infinite drain age reports ready"),
     Case("A38", SRC + "api.py", "    _install_validation_handler(app)\n", "    pass\n",
          [T + "test_api_validation.py"], "a NaN / surrogate / deep POST body is a 500"),
+    # decision 1: the tenant name rule on request-borne tenants
+    Case("A39", SRC + "naming.py", 'return name if TENANT_NAME.fullmatch(name) else ""',
+         'return name if TENANT_NAME.match(name) else ""', [T + "test_tenant_name_rule.py"],
+         "tenant name rule accepts a valid prefix (match, not fullmatch)"),
+    Case("A40", SRC + "naming.py", "if not isinstance(value, str) or not value.isascii():",
+         "if not isinstance(value, str):", [T + "test_tenant_name_rule.py"],
+         "non-ASCII tenant folded onto ASCII (KELVIN SIGN -> k)"),
+    Case("A41", SRC + "envelope.py", "        if not name:\n            raise InvalidEnvelope(f\"tenant is not a tenant name",
+         "        if False:\n            raise InvalidEnvelope(f\"tenant is not a tenant name",
+         [T + "test_tenant_name_rule.py"], "envelope with an unusable tenant written (to a rewritten schema)"),
+    Case("A42", SRC + "envelope.py", "        tenant = name\n", "",
+         [T + "test_tenant_name_rule.py"], "envelope tenant case variant not lower-cased"),
+    Case("A43", SRC + "api.py", "    if not name:\n        raise HTTPException(status_code=400, detail=\"tenant is not",
+         "    if False:\n        raise HTTPException(status_code=400, detail=\"tenant is not",
+         [T + "test_tenant_name_rule.py"], "API tenant parameter passed through unchecked"),
+    Case("A44", SRC + "api.py", "def verify_audit(tenant: str | None = Depends(tenant_param),",
+         "def verify_audit(tenant: str | None = Query(default=None),",
+         [T + "test_tenant_name_rule.py"], "one route skips the tenant rule"),
 ]
 
 

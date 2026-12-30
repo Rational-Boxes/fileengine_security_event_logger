@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from . import codes
+from .naming import valid_tenant_name
 
 log = logging.getLogger("audit_service.envelope")
 from .hashing import canonical_json
@@ -171,6 +172,14 @@ def parse_envelope(env: dict) -> AuditRow:
     # replaced character would route the event to a different tenant's log.
     if tenant and _UNSTORABLE.search(str(tenant)):
         raise InvalidEnvelope("tenant contains NUL or an unpaired surrogate")
+    if scope == "tenant":
+        # The tenant-name rule ([a-z0-9_]+, a case variant lower-cased). A name
+        # that fails it is refused, so the entry is dead-lettered (kept, CRITICAL)
+        # rather than written to whichever schema a rewrite would land on.
+        name = valid_tenant_name(tenant)
+        if not name:
+            raise InvalidEnvelope(f"tenant is not a tenant name: {str(tenant)[:80]!r}")
+        tenant = name
 
     try:
         event_id = str(uuid.UUID(str(req("event_id"))))
