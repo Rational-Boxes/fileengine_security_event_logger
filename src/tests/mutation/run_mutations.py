@@ -53,7 +53,7 @@ class Case:
 
 
 CASES = [
-    Case("A01", SRC + "envelope.py", "    return str(v)[:maxlen]", "    return str(v)",
+    Case("A01", SRC + "envelope.py", "    return _clean(str(v))[:maxlen]", "    return _clean(str(v))",
          [T + "test_envelope.py", T + "test_fuzz_envelope.py"],
          "drop the column-width truncation of bounded text fields"),
     Case("A02", SRC + "envelope.py", 'if scope == "tenant" and not tenant:',
@@ -154,7 +154,7 @@ CASES = [
     Case("A31", SRC + "envelope.py", '        raise InvalidEnvelope("detail holds a non-finite number (NaN/Infinity)")',
          "        return obj", [T + "test_product_bugs_pinned.py", T + "test_fuzz_envelope.py"],
          "BUG-A3: NaN in detail accepted"),
-    Case("A32", SRC + "envelope.py", '    return _UNSTORABLE.sub("\ufffd", v)', "    return v",
+    Case("A32", SRC + "envelope.py", '    return _UNSTORABLE.sub("\\ufffd", v)', "    return v",
          [T + "test_product_bugs_pinned.py", T + "test_fuzz_envelope.py"],
          "BUG-A4: NUL / lone surrogate reaches Postgres"),
     Case("A33", SRC + "envelope.py", "        return int(Decimal(repr(obj)))", "        return obj",
