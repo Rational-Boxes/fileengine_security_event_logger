@@ -167,6 +167,7 @@ behaviour. None were deleted.
 | BUG-A5 | `puller._to_audit_row`: `target_uid`, `source_iface` and `source_addr` are clamped to 64, 16 and 64 characters. |
 | BUG-A8 | `auth.py`: `_exp_seconds` refuses a non-finite, non-numeric or bool exp. A non-object payload or non-list role values are `AuthError` (401). Both the tenant and the console paths are covered. |
 | BUG-A9 | `drain_health.is_healthy`: an infinite or NaN age reports NOT ready, with no exception. |
+| API-422 (new; brief §5) | `api._install_validation_handler`: FastAPI's 422 echoed the input, so a NaN, a lone surrogate or a 5000-deep POST body to `/v1/security/queue/transition` or `/v1/security/incidents/{id}/status` was a **500** for an authenticated caller (measured, all four). It is now the same `{"detail": [...]}` 422 with the echo made JSON-safe (`test_api_validation.py`). |
 | BUG-A10 (new, was "suspected") | `envelope._clean_json`: a detail float of 1e16 or more is stored as the integer JSONB prints back. Measured on the dev Postgres: `'{"big":1e+20}'::jsonb` reads back as `100000000000000000000`, so the row verified as TAMPERED. A live regression test now runs `verify_chain` over such a row. |
 
 Also: `AUDIT_CONTRACT.md` "Delivery semantics" now describes the retry and the
@@ -174,15 +175,15 @@ dead-letter stream. The test fake (`_FakeRedis`) gained XAUTOCLAIM and XADD. The
 envelope fuzz no longer tolerates the A1–A4 classes, and now also fails on lone
 surrogates and NUL in detail. The core-record fuzz now asserts the A5 widths.
 
-New mutants A24–A37 cover the fixes. A01, A19, A22 and A23 were re-pointed at the
-changed code. **Final run: 37/37 killed.**
+New mutants A24–A38 cover the fixes. A01, A19, A22 and A23 were re-pointed at the
+changed code. **Final run: 38/38 killed.**
 
 ### Test counts after
 
 | run | passed | failed | skipped |
 |---|---|---|---|
-| offline (PG/Redis unreachable) | 510 | 0 | 149 (all "not reachable" live suites) |
-| live: dev Postgres :5434 + Redis :6379 (`.env`) | 641 | 0 | 18 |
+| offline (PG/Redis unreachable) | 514 | 0 | 149 (all "not reachable" live suites) |
+| live: dev Postgres :5434 + Redis :6379 (`.env`) | 645 | 0 | 18 (16 S3 variants, run separately below; 2 opt-in) |
 | live S3 variants: dev MinIO :9000, throwaway bucket `fixverify-audit-<ts>`, created and deleted (43 objects) | 32 (retention files) | 0 | 2 |
 | fuzz, default seed + `FUZZ_ITERATIONS=1000` with seeds 7 and 99 | 22 each | 0 | 0 |
 

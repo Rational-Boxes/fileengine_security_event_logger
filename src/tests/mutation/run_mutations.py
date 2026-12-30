@@ -174,6 +174,8 @@ CASES = [
          '        shown = f"{int(age)}s" if math.isfinite(age) else "never"',
          '        shown = f"{int(age)}s"', [T + "test_drain_health_unit.py"],
          "BUG-A9: infinite drain age reports ready"),
+    Case("A38", SRC + "api.py", "    _install_validation_handler(app)\n", "    pass\n",
+         [T + "test_api_validation.py"], "a NaN / surrogate / deep POST body is a 500"),
 ]
 
 

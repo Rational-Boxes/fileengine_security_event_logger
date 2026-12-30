@@ -23,6 +23,8 @@ consumes these endpoints.
 from __future__ import annotations
 
 import logging
+import math
+import re
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
@@ -99,10 +101,54 @@ def _check_db(config) -> bool:
         return False
 
 
+_ECHO_MAX = 200
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _json_safe(v, depth: int = 0):
+    """``v`` reduced to something a strict JSON encoder can always emit."""
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else repr(v)
+    if isinstance(v, str):
+        return _UNSTORABLE.sub("\ufffd", v[:_ECHO_MAX])
+    if depth < 4 and isinstance(v, (list, tuple)):
+        return [_json_safe(x, depth + 1) for x in list(v)[:20]]
+    if depth < 4 and isinstance(v, dict):
+        return {_UNSTORABLE.sub("\ufffd", str(k)[:_ECHO_MAX]): _json_safe(x, depth + 1)
+                for k, x in list(v.items())[:20]}
+    return _UNSTORABLE.sub("\ufffd", repr(v)[:_ECHO_MAX])
+
+
+def _install_validation_handler(app) -> None:
+    """FastAPI's default 422 echoes the offending input, so a NaN, a lone
+    surrogate or a deep structure in a POST body turned the 422 into a 500 while
+    being reported. Same ``{"detail": [...]}`` envelope, echo made JSON-safe."""
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request, exc):  # noqa: ARG001
+        errors = []
+        for err in exc.errors():
+            e = {k: v for k, v in dict(err).items() if k not in ("input", "ctx", "url")}
+            if "input" in err:
+                e["input"] = _json_safe(err["input"])
+            if err.get("ctx"):
+                e["ctx"] = _json_safe(err["ctx"])
+            e["loc"] = _json_safe(list(err.get("loc", ())))
+            if "msg" in e:
+                e["msg"] = _json_safe(e["msg"])
+            errors.append(e)
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+
 def create_app(config: Config | None = None) -> FastAPI:
     config = config or Config()
     app = FastAPI(title="FileEngine Audit Query API", version="0.1.0")
     app.state.config = config
+    _install_validation_handler(app)
 
     # Route-scoped IP allowlist for the unauthenticated monitoring endpoints
     # (security review L2). Endpoints already bind loopback; when
