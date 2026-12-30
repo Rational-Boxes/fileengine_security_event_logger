@@ -284,7 +284,8 @@ def test_dry_run_reports_the_plan_and_changes_nothing(pg_conn, tenant, cfg):
 
 
 @pytest.mark.skipif(os.environ.get("AUDIT_TEST_DISPOSABLE_DB") != "1",
-                    reason="drops partitions of the shared global table")
+                    reason="drops partitions of the shared global table: opt-in on a disposable DB "
+                           "with AUDIT_TEST_DISPOSABLE_DB=1")
 def test_global_chain_lifecycle(pg_conn, global_table, cfg):
     scope = retention.scope_for(None, cfg)
     with pg_conn.cursor() as cur:   # a clean global chain on the disposable DB

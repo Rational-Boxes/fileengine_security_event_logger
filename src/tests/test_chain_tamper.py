@@ -19,12 +19,14 @@ The audit log's integrity guarantee is ``row_hash = SHA-256(prev_hash ‖ canoni
 any edit, deletion, or reordering of rows breaks the linkage and is detectable.
 ``test_hashing.py`` covers the single-row primitives; this suite builds a
 multi-row chain and proves the *chain-level* properties a verifier relies on,
-without needing a live Postgres (mirrors the linkage logic of verify.verify_chain).
+without needing a live Postgres, through the same ``ChainWalker`` that
+``verify.verify_chain`` uses.
 
 Run: ``PYTHONPATH=src pytest src/tests/test_chain_tamper.py``
 """
 from datetime import datetime, timezone
 
+from audit_service.chain import ChainWalker
 from audit_service.hashing import canonical_json, canonical_row, compute_row_hash
 
 
@@ -51,18 +53,20 @@ def _build_chain(canonicals):
     return chain
 
 
-def _verify(chain):
-    """Recompute the chain the way verify.verify_chain does: each row's stored
-    hash must equal SHA-256(prev ‖ canonical), and prev must equal the previous
-    row's stored hash. Returns the 1-based index of the first broken row, or None."""
-    expected_prev = None
-    for i, row in enumerate(chain, start=1):
-        if row["prev_hash"] != expected_prev:
-            return i  # linkage broken (row moved/removed/inserted)
-        if compute_row_hash(row["prev_hash"], row["canonical"]) != row["row_hash"]:
-            return i  # content edited
-        expected_prev = row["row_hash"]
-    return None
+def _verify(chain, seqs=None):
+    """Walk the chain with the PRODUCTION walker (``chain.ChainWalker``, the one
+    ``verify.verify_chain`` and the archiver use) and return the seq of the first
+    broken row, or None. ``seqs`` are the stored seq values (default 1..n): a
+    deleted row leaves a gap, as the BIGSERIAL would.
+
+    This used to be a private re-implementation of the linkage rule, so the
+    suite tested its own copy: breaking the real verifier changed nothing here.
+    """
+    walker = ChainWalker()
+    for seq, row in zip(seqs or range(1, len(chain) + 1), chain):
+        walker.step(seq=seq, prev_hash=row["prev_hash"], row_hash=row["row_hash"],
+                    canonical=row["canonical"])
+    return walker.broken_seq
 
 
 def _sample_canonicals():
@@ -91,13 +95,13 @@ def test_deleted_row_is_detected():
     chain = _build_chain(_sample_canonicals())
     # Drop row 2 to erase evidence; row 3's prev_hash no longer matches row 1.
     del chain[1]
-    assert _verify(chain) == 2
+    assert _verify(chain, seqs=[1, 3, 4]) == 3
 
 
 def test_reordered_rows_are_detected():
     chain = _build_chain(_sample_canonicals())
     chain[1], chain[2] = chain[2], chain[1]
-    assert _verify(chain) is not None
+    assert _verify(chain) == 2
 
 
 def test_forged_row_recompute_still_breaks_downstream():
