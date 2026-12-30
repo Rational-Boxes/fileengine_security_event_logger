@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from . import codes
+from .naming import valid_tenant_name
 
 log = logging.getLogger("audit_service.envelope")
 from .hashing import canonical_json
@@ -61,10 +65,55 @@ class AuditRow:
     tenant: str | None       # schema selector for scope=tenant; also a column on the global table
 
 
+# Characters PostgreSQL cannot store: NUL in text (and as \u0000 in JSONB), and
+# lone UTF-16 surrogates, which have no UTF-8 encoding at all. Either one made
+# the INSERT fail for the WHOLE batch (BUG-A4). They are replaced, not refused,
+# for the reason _refuse_name gives: the event is a security record and must
+# not be lost over one bad character. U+FFFD (not deletion) keeps "a\0b"
+# distinguishable from "ab".
+_UNSTORABLE = re.compile("[\\x00\\ud800-\\udfff]")
+
+
+def _clean(v: str) -> str:
+    return _UNSTORABLE.sub("\ufffd", v)
+
+
 def _s(v, maxlen: int) -> str | None:
     if v is None or v == "":
         return None
-    return str(v)[:maxlen]
+    return _clean(str(v))[:maxlen]
+
+
+def _clean_json(obj):
+    """``obj`` with unstorable characters replaced in every key and string;
+    non-finite numbers refused (JSON has no NaN/Infinity, so JSONB rejects the
+    bare token canonical_json would emit — BUG-A3)."""
+    if isinstance(obj, str):
+        return _clean(obj)
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise InvalidEnvelope("detail holds a non-finite number (NaN/Infinity)")
+    if isinstance(obj, float) and "e+" in repr(obj):
+        # JSONB stores numbers as numeric and prints 1e+20 back as
+        # 100000000000000000000, which reads back as an int, so the canonical
+        # text hashed at insert ("1e+20") never reproduced at verify and the row
+        # read as TAMPERED (measured on Postgres 2026-12-30). Every float this
+        # large is integral; store the decimal integer JSONB will print.
+        return int(Decimal(repr(obj)))
+    if isinstance(obj, dict):
+        return {_clean(str(k)) if not isinstance(k, str) else _clean(k): _clean_json(v)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean_json(v) for v in obj]
+    return obj
+
+
+def _code(table: dict, v):
+    """``table[v]`` or None. A JSON array/object is unhashable, and the
+    ``TypeError`` used to escape the poison path (BUG-A1)."""
+    try:
+        return table.get(v)
+    except TypeError:
+        return None
 
 
 def _refuse_name(value):
@@ -85,7 +134,14 @@ def _parse_ts(v) -> datetime:
     if isinstance(v, bool):  # bool is an int subclass; reject explicitly
         raise InvalidEnvelope(f"bad ts: {v!r}")
     if isinstance(v, (int, float)):
-        return datetime.fromtimestamp(v, tz=timezone.utc)
+        # NaN/Infinity and values outside the platform's time_t range raised
+        # ValueError/OverflowError/OSError, which escaped the poison path (BUG-A2).
+        if isinstance(v, float) and not math.isfinite(v):
+            raise InvalidEnvelope(f"bad ts: {v!r}")
+        try:
+            return datetime.fromtimestamp(v, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError) as e:
+            raise InvalidEnvelope(f"ts out of range: {v!r}") from e
     if isinstance(v, str) and v:
         try:
             dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
@@ -112,53 +168,67 @@ def parse_envelope(env: dict) -> AuditRow:
     tenant = env.get("tenant")
     if scope == "tenant" and not tenant:
         raise InvalidEnvelope("scope=tenant requires a tenant")
+    # The tenant selects a schema, so it is refused rather than rewritten: a
+    # replaced character would route the event to a different tenant's log.
+    if tenant and _UNSTORABLE.search(str(tenant)):
+        raise InvalidEnvelope("tenant contains NUL or an unpaired surrogate")
+    if scope == "tenant":
+        # The tenant-name rule ([a-z0-9_]+, a case variant lower-cased). A name
+        # that fails it is refused, so the entry is dead-lettered (kept, CRITICAL)
+        # rather than written to whichever schema a rewrite would land on.
+        name = valid_tenant_name(tenant)
+        if not name:
+            raise InvalidEnvelope(f"tenant is not a tenant name: {str(tenant)[:80]!r}")
+        tenant = name
 
     try:
         event_id = str(uuid.UUID(str(req("event_id"))))
     except ValueError as e:
         raise InvalidEnvelope(f"event_id is not a UUID: {env.get('event_id')!r}") from e
 
-    category = codes.CATEGORY.get(req("category"))
+    category = _code(codes.CATEGORY, req("category"))
     if category is None:
         raise InvalidEnvelope(f"unknown category: {env.get('category')!r}")
 
-    outcome = codes.OUTCOME.get(req("outcome"))
+    outcome = _code(codes.OUTCOME, req("outcome"))
     if outcome is None:
         raise InvalidEnvelope(f"unknown outcome: {env.get('outcome')!r}")
 
     target_type = None
     tt = env.get("target_type")
     if tt not in (None, ""):
-        target_type = codes.TARGET_TYPE.get(tt)
+        target_type = _code(codes.TARGET_TYPE, tt)
         if target_type is None:
             raise InvalidEnvelope(f"unknown target_type: {tt!r}")
 
     roles = env.get("actor_roles")
     if isinstance(roles, (list, tuple)):
-        roles = ",".join(str(r) for r in roles) or None
+        roles = _clean(",".join(str(r) for r in roles)) or None
     elif roles is not None:
-        roles = str(roles)
+        roles = _clean(str(roles))
 
     # Always canonicalize detail so the hash computed at insert reproduces exactly
     # when verify reads the value back from JSONB (§7). A string that is itself
     # valid JSON is parsed first; otherwise it is stored as a JSON string value.
     detail = env.get("detail")
     if detail is not None:
-        if isinstance(detail, str):
-            try:
-                detail = canonical_json(json.loads(detail))
-            except ValueError:
-                detail = canonical_json(detail)
-        else:
-            detail = canonical_json(detail)
+        try:
+            if isinstance(detail, str):
+                try:
+                    detail = json.loads(detail)
+                except ValueError:
+                    pass   # not JSON: stored as a JSON string value
+            detail = canonical_json(_clean_json(detail))
+        except RecursionError as e:
+            raise InvalidEnvelope("detail is nested too deeply") from e
 
     return AuditRow(
         event_id=event_id,
         ts=_parse_ts(req("ts")),
         category=category,
-        action=str(req("action"))[:32],
+        action=_clean(str(req("action")))[:32],
         outcome=outcome,
-        actor=str(req("actor"))[:255],
+        actor=_clean(str(req("actor")))[:255],
         actor_roles=roles,
         target_uid=_s(env.get("target_uid"), 64),
         # DROPPED AT INGEST, ALWAYS. The audit log records identifiers and

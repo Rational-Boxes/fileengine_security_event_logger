@@ -57,12 +57,23 @@ CREATE TABLE IF NOT EXISTS accountability_cursor (
 );
 """
 
+# (column, statement): each statement runs only when its column is missing.
+# ``ADD COLUMN IF NOT EXISTS`` is NOT free when the column exists: it still takes
+# ACCESS EXCLUSIVE on the table first. The consumer runs this on every reconnect,
+# and the poller holds the table for a whole drain pass (minutes, with thousands
+# of tenants), so an unconditional ALTER queued behind it, hit the statement
+# timeout, reconnected, and queued again: the audit writer never got past
+# connecting and nothing was written. Checking the catalogue first takes no lock.
 MIGRATIONS = (
-    "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_at TIMESTAMPTZ",
-    "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_seq BIGINT",
-    "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_reason TEXT",
-    "ALTER TABLE accountability_cursor "
-    "ADD COLUMN IF NOT EXISTS last_polled_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+    ("halted_at",
+     "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_at TIMESTAMPTZ"),
+    ("halted_seq",
+     "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_seq BIGINT"),
+    ("halted_reason",
+     "ALTER TABLE accountability_cursor ADD COLUMN IF NOT EXISTS halted_reason TEXT"),
+    ("last_polled_at",
+     "ALTER TABLE accountability_cursor "
+     "ADD COLUMN IF NOT EXISTS last_polled_at TIMESTAMPTZ NOT NULL DEFAULT now()"),
 )
 
 
@@ -90,10 +101,21 @@ class CursorStore:
 
     def ensure_schema(self, conn) -> None:
         with conn.cursor() as cur:
-            cur.execute(DDL)
-            # Idempotent, for a cursor table provisioned before the halt columns.
-            for statement in MIGRATIONS:
-                cur.execute(statement)
+            # Neither step may lock an existing table (see MIGRATIONS): the
+            # CREATE only runs when the table is absent, and each ALTER only
+            # when its column is.
+            cur.execute("SELECT to_regclass('accountability_cursor') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                cur.execute(DDL)
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'accountability_cursor' "
+                "AND table_schema = current_schema()")
+            present = {r[0] for r in cur.fetchall()}
+            # For a cursor table provisioned before the halt columns.
+            for column, statement in MIGRATIONS:
+                if column not in present:
+                    cur.execute(statement)
 
     def get(self, conn, tenant: str) -> CursorState:
         with conn.cursor() as cur:

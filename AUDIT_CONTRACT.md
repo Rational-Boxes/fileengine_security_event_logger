@@ -87,6 +87,16 @@ Two rules follow for anything consuming this log:
 
 - **At-least-once** (consumer group `XREADGROUP` + `XACK`). The consumer acks only
   after the DB commit; the `(event_id, ts)` unique key absorbs re-delivery.
-- **Poison messages** (structurally invalid envelopes) are logged and dropped
-  (acked) with a counter — they can never be written and must not block the
-  stream. A durable dead-letter is a later refinement.
+- **Retry.** A failed write leaves its messages pending. The consumer re-reads
+  its own pending list at start and after any failed cycle, and every
+  `AUDIT_CLAIM_INTERVAL_S` (60) claims entries any consumer of the group left
+  idle for `AUDIT_CLAIM_MIN_IDLE_MS` (300000). Retried messages are written one
+  per transaction, so one bad row cannot fail its neighbours.
+- **Dead letter.** A message that can never be written goes to
+  `AUDIT_DEAD_LETTER_STREAM` (default `<FILEENGINE_AUDIT_STREAM>:dead`) with its
+  raw `payload`, `source_id`, `reason` and `attempts`, is logged at CRITICAL,
+  and is then acked. That covers an invalid envelope (at once) and a row whose
+  write fails `AUDIT_MAX_WRITE_ATTEMPTS` (5) times while the database is
+  otherwise healthy. A database or core outage counts no attempts. The
+  dead-letter stream is never trimmed: every entry is a security event that is
+  NOT in the chain and needs a human.

@@ -142,3 +142,14 @@ def test_a_boolean_ts_is_refused_not_read_as_epoch_0_or_1(ts):
     # 1970-01-01T00:00:01Z, a plausible-looking but invented occurrence time.
     with pytest.raises(InvalidEnvelope, match="bad ts"):
         parse_envelope({**GOOD, "ts": ts})
+
+
+def test_large_floats_in_detail_are_stored_as_the_integer_jsonb_prints():
+    """JSONB prints 1e+20 back as 100000000000000000000 (an int when read), so
+    canonicalising the float form made the row verify as tampered."""
+    from audit_service.envelope import parse_envelope
+    base = {"event_id": "11111111-1111-1111-1111-111111111111", "ts": "2026-07-10T12:00:00Z",
+            "tenant": "acme", "category": "access", "action": "read", "outcome": "ok",
+            "actor": "alice"}
+    row = parse_envelope({**base, "detail": {"a": 1e20, "b": 1.2345e20, "c": 0.5, "d": 1e-7}})
+    assert row.detail == '{"a":100000000000000000000,"b":123450000000000000000,"c":0.5,"d":1e-07}'

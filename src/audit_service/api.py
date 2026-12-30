@@ -23,6 +23,8 @@ consumes these endpoints.
 from __future__ import annotations
 
 import logging
+import math
+import re
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
@@ -39,6 +41,7 @@ from . import queue as ack_queue
 from .publisher import AuditPublisher
 from .rules import Rule
 from .verify import verify_chain
+from .naming import valid_tenant_name
 
 
 class _Noop:
@@ -99,10 +102,69 @@ def _check_db(config) -> bool:
         return False
 
 
+_ECHO_MAX = 200
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _json_safe(v, depth: int = 0):
+    """``v`` reduced to something a strict JSON encoder can always emit."""
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else repr(v)
+    if isinstance(v, str):
+        return _UNSTORABLE.sub("\ufffd", v[:_ECHO_MAX])
+    if depth < 4 and isinstance(v, (list, tuple)):
+        return [_json_safe(x, depth + 1) for x in list(v)[:20]]
+    if depth < 4 and isinstance(v, dict):
+        return {_UNSTORABLE.sub("\ufffd", str(k)[:_ECHO_MAX]): _json_safe(x, depth + 1)
+                for k, x in list(v.items())[:20]}
+    return _UNSTORABLE.sub("\ufffd", repr(v)[:_ECHO_MAX])
+
+
+def _install_validation_handler(app) -> None:
+    """FastAPI's default 422 echoes the offending input, so a NaN, a lone
+    surrogate or a deep structure in a POST body turned the 422 into a 500 while
+    being reported. Same ``{"detail": [...]}`` envelope, echo made JSON-safe."""
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request, exc):  # noqa: ARG001
+        errors = []
+        for err in exc.errors():
+            e = {k: v for k, v in dict(err).items() if k not in ("input", "ctx", "url")}
+            if "input" in err:
+                e["input"] = _json_safe(err["input"])
+            if err.get("ctx"):
+                e["ctx"] = _json_safe(err["ctx"])
+            e["loc"] = _json_safe(list(err.get("loc", ())))
+            if "msg" in e:
+                e["msg"] = _json_safe(e["msg"])
+            errors.append(e)
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+
+def tenant_param(tenant: str | None = Query(default=None)) -> str | None:
+    """The ``tenant`` query parameter under the tenant-name rule.
+
+    Absent or blank keeps its existing meaning (no tenant: cross-tenant, which
+    ``has_audit_read`` admits only for the deployment tier). Anything else must
+    be a tenant name ([a-z0-9_]+, a case variant lower-cased) or the request is
+    refused with 400 -- never passed through to a schema name."""
+    if tenant is None or not tenant.strip():
+        return tenant
+    name = valid_tenant_name(tenant)
+    if not name:
+        raise HTTPException(status_code=400, detail="tenant is not a valid tenant name")
+    return name
+
+
 def create_app(config: Config | None = None) -> FastAPI:
     config = config or Config()
     app = FastAPI(title="FileEngine Audit Query API", version="0.1.0")
     app.state.config = config
+    _install_validation_handler(app)
 
     # Route-scoped IP allowlist for the unauthenticated monitoring endpoints
     # (security review L2). Endpoints already bind loopback; when
@@ -228,7 +290,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 for k, v in filters.items() if v}
 
     @app.get("/v1/audit/query")
-    def query_audit(tenant: str | None = Query(default=None), actor: str | None = None,
+    def query_audit(tenant: str | None = Depends(tenant_param), actor: str | None = None,
                     source_addr: str | None = None,
                     target_uid: str | None = None, category: str | None = None,
                     action: str | None = None, outcome: str | None = None,
@@ -275,7 +337,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         return {"rows": rows, "page": page, "page_size": page_size, "count": len(rows)}
 
     @app.get("/v1/audit/export")
-    def export_audit(tenant: str | None = Query(default=None), actor: str | None = None,
+    def export_audit(tenant: str | None = Depends(tenant_param), actor: str | None = None,
                     source_addr: str | None = None,
                      target_uid: str | None = None, category: str | None = None,
                      action: str | None = None, outcome: str | None = None,
@@ -299,7 +361,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         return StreamingResponse(stream(), media_type="application/x-ndjson")
 
     @app.get("/v1/audit/verify")
-    def verify_audit(tenant: str | None = Query(default=None),
+    def verify_audit(tenant: str | None = Depends(tenant_param),
                      ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         conn = db.connect(config)
@@ -313,7 +375,7 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     # ---- security: incidents (§11) ----
     @app.get("/v1/security/incidents")
-    def get_incidents(tenant: str | None = Query(default=None), status: str | None = None,
+    def get_incidents(tenant: str | None = Depends(tenant_param), status: str | None = None,
                       limit: int = 100,
                       audience: str | None = Query(default=None),
                       scope: str | None = Query(default=None),
@@ -346,7 +408,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         return {"incidents": rows}
 
     @app.post("/v1/security/incidents/{incident_id}/status")
-    def set_incident(incident_id: int, body: dict, tenant: str | None = Query(default=None),
+    def set_incident(incident_id: int, body: dict, tenant: str | None = Depends(tenant_param),
                      ident: auth.Identity = Depends(identity)):
         """The original flat status setter. Kept for tenant-audience incidents.
 
@@ -480,7 +542,7 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     # ---- security: rules (the rule builder's backend, §11) ----
     @app.get("/v1/security/rules")
-    def get_rules(tenant: str | None = Query(default=None), ident: auth.Identity = Depends(identity)):
+    def get_rules(tenant: str | None = Depends(tenant_param), ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         store = security.RulesStore(lambda: db.connect(config))
         try:
@@ -503,7 +565,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 "listed": listed, "capabilities": caps}
 
     @app.put("/v1/security/rules")
-    def put_rule(body: dict, tenant: str | None = Query(default=None),
+    def put_rule(body: dict, tenant: str | None = Depends(tenant_param),
                  ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         try:
@@ -522,7 +584,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.delete("/v1/security/rules/{rule_id}")
-    def delete_rule(rule_id: str, tenant: str | None = Query(default=None),
+    def delete_rule(rule_id: str, tenant: str | None = Depends(tenant_param),
                     ident: auth.Identity = Depends(identity)):
         require_read(tenant, ident)
         store = security.RulesStore(lambda: db.connect(config))
@@ -546,7 +608,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/v1/security/rules/validate")
-    def validate_rule(body: dict, tenant: str | None = Query(default=None),
+    def validate_rule(body: dict, tenant: str | None = Depends(tenant_param),
                       ident: auth.Identity = Depends(identity)):
         """Replay a rule over the tenant's NEWEST matching events (oldest first).
 

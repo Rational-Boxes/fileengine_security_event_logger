@@ -48,6 +48,8 @@ Two failure modes this is built to make loud rather than quiet:
 """
 from __future__ import annotations
 
+import math
+
 import logging
 import time
 
@@ -149,7 +151,12 @@ def is_healthy(state: dict, stale_after_s: float = DEFAULT_STALE_AFTER_S) -> tup
         return False, f"integrity halt on: {names}"
     age = state.get("oldest_pass_age_s")
     if age is not None and age > stale_after_s:
-        return False, f"drain is stale ({int(age)}s since a cursor last advanced)"
+        # Not int(age): an infinite age (PG17 intervals can be infinite) raised
+        # OverflowError, and /readyz's catch-all then reported READY (BUG-A9).
+        shown = f"{int(age)}s" if math.isfinite(age) else "never"
+        return False, f"drain is stale ({shown} since a cursor last advanced)"
+    if age is not None and math.isnan(age):
+        return False, "drain is stale (cursor age is not a number)"
     return True, "ok"
 
 

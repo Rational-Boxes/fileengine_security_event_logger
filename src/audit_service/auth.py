@@ -28,6 +28,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import time
 from dataclasses import dataclass
 
@@ -141,12 +142,14 @@ def verify_jwt(token: str, secret: str, *, leeway: int = 30,
         payload = json.loads(_b64url_decode(payload_b64))
     except Exception as e:
         raise AuthError("bad payload") from e
+    if not isinstance(payload, dict):
+        raise AuthError("bad payload")
     if by_console:
         return _console_identity(payload, leeway=leeway,
                                  deployment_audience=deployment_audience,
                                  require_mfa=deployment_require_mfa)
     exp = payload.get("exp")
-    if exp is not None and time.time() > float(exp) + leeway:
+    if exp is not None and time.time() > _exp_seconds(exp) + leeway:
         raise AuthError("token expired")
     raw = payload.get("roles")
     user = str(payload.get("sub") or payload.get("user") or "")
@@ -161,7 +164,27 @@ def verify_jwt(token: str, secret: str, *, leeway: int = 30,
         return Identity(user=user, roles_by_tenant={})
 
     roles = raw if isinstance(raw, dict) else {}
+    if not all(isinstance(v, (list, tuple)) for v in roles.values()):
+        # list(5) was a TypeError (HTTP 500); list("admins") silently became
+        # characters. A malformed claim is a refusal (BUG-A8).
+        raise AuthError("malformed roles claim")
     return Identity(user=user, roles_by_tenant={k: list(v) for k, v in roles.items()})
+
+
+def _exp_seconds(exp) -> float:
+    """``exp`` as finite epoch seconds, or AuthError.
+
+    float() alone turned "nan" into a token that never expires (every
+    comparison with NaN is False) and "abc"/[] into a 500 (BUG-A8)."""
+    if isinstance(exp, bool):
+        raise AuthError("malformed exp claim")
+    try:
+        value = float(exp)
+    except (TypeError, ValueError, OverflowError):
+        raise AuthError("malformed exp claim") from None
+    if not math.isfinite(value):
+        raise AuthError("malformed exp claim")
+    return value
 
 
 def _console_identity(payload: dict, *, leeway: int, deployment_audience: str,
@@ -174,7 +197,7 @@ def _console_identity(payload: dict, *, leeway: int, deployment_audience: str,
     exp = payload.get("exp")
     if exp is None:
         raise AuthError("console token without expiry")
-    if time.time() > float(exp) + leeway:
+    if time.time() > _exp_seconds(exp) + leeway:
         raise AuthError("token expired")
     raw = payload.get("roles")
     if not isinstance(raw, list):

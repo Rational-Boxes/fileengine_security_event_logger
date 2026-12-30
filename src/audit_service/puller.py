@@ -96,12 +96,15 @@ def _to_audit_row(rec, tenant: str | None) -> AuditRow:
         outcome=codes.OUTCOME["ok"],
         actor=rec.actor[:255],
         actor_roles=(",".join(rec.actor_roles) or None),
-        target_uid=(rec.target_uid or None),
+        # Clamped to the audit_log column widths, like envelope._s (BUG-A5): an
+        # 18-char source_iface ('cli:e2e_1790112576') failed the INSERT and
+        # stalled the drain, retrying the same record forever.
+        target_uid=((rec.target_uid or "")[:64] or None),
         target_name=None,
         target_type=target_type,
         detail=detail,
-        source_iface=(rec.source_iface or None),
-        source_addr=(rec.source_addr or None),
+        source_iface=((rec.source_iface or "")[:16] or None),
+        source_addr=((rec.source_addr or "")[:64] or None),
         request_id=None,
         scope=("global" if tenant is None else "tenant"),
         tenant=(rec.global_tenant or None) if tenant is None else tenant,
