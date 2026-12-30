@@ -19,14 +19,31 @@ A background worker (separate process, like CSAI's ingest and the discussion
 consumer) that reads the ``fileengine:audit`` Redis Stream through a consumer
 group and, for each batch:
 
-  1. parses envelopes into rows (poison messages are logged + dropped/acked —
-     they can never be written, and must not block the stream forever);
+  1. parses envelopes into rows. A message that can never be written (poison)
+     is diverted to the dead-letter stream and acked there — one bad message
+     must neither block the stream forever nor take its batch with it;
   2. writes the valid rows in one transaction and commits;
   3. acks the valid messages *only after* the commit succeeds.
 
 At-least-once delivery + the ``(event_id, ts)`` idempotency key mean a crash
-between commit and ack simply re-delivers and the re-insert no-ops. A DB failure
-leaves the valid messages un-acked so they are retried on the next delivery.
+between commit and ack simply re-delivers and the re-insert no-ops.
+
+RETRY (BUG-A6). ``XREADGROUP ... >`` only ever returns entries never delivered
+to the group, so an un-acked message is invisible to it: before this, a failed
+write left its batch in the pending list (PEL) for good and the security events
+were silently lost. Now the consumer re-reads its own PEL (id ``0``) at start
+and after every failed cycle, and periodically XAUTOCLAIMs entries any consumer
+of the group left idle (the folder_actions retry pattern). Re-read entries are
+written ONE PER TRANSACTION, so a single bad row cannot fail its neighbours. A
+row whose own write fails while the database is otherwise healthy (a fresh
+connection answers ``SELECT 1``) counts an attempt; after
+``AUDIT_MAX_WRITE_ATTEMPTS`` it is diverted to ``AUDIT_DEAD_LETTER_STREAM`` with
+its raw payload, loudly. A failure the database or the core is to blame for
+(connection lost, accountability drain failed) counts nothing: an outage must
+never push good events into the dead-letter stream.
+
+The dead-letter stream is never trimmed by this service. An entry there is a
+security event that was NOT recorded in the chain; it needs a human.
 
 ``process`` is a single pure-ish cycle (unit/live-tested); ``run_forever`` is the
 loop with reconnect/backoff. Launch: ``audit-consumer``.
@@ -36,6 +53,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Callable, List, Tuple
 
 from . import db
@@ -50,6 +68,13 @@ log = logging.getLogger("audit_service.consumer")
 
 Entry = Tuple[str, dict]
 
+# A dead-letter reason is a diagnostic, not a record: keep it bounded.
+_REASON_MAX = 500
+
+
+def _decode(v) -> str:
+    return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+
 
 class RedisAuditSource:
     """XREADGROUP over the aggregating audit stream for the writer's group."""
@@ -59,7 +84,13 @@ class RedisAuditSource:
         self.stream = config.audit_stream
         self.group = config.audit_group
         self.consumer = consumer_name or config.consumer_name
+        self.dead_letter_stream = getattr(config, "dead_letter_stream", None) \
+            or self.stream + ":dead"
         self._redis = None
+        # Raw fields of the entries handed out by the LAST read, so a message
+        # diverted to the dead-letter stream carries its exact original bytes.
+        # Replaced on every read: bounded by the read count.
+        self._raw: dict = {}
 
     def _client(self):
         if self._redis is None:
@@ -79,23 +110,79 @@ class RedisAuditSource:
 
     @staticmethod
     def _parse(fields) -> dict:
-        raw = fields.get(b"payload") or fields.get("payload")
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        try:
-            return json.loads(raw) if raw else {}
-        except ValueError:
+        """The decoded ``payload``; ``{}`` (poison) when it cannot be decoded.
+
+        Strict UTF-8 on purpose: a payload that is not UTF-8 is not an envelope
+        (and is kept verbatim in the dead-letter stream), but its
+        UnicodeDecodeError used to escape ``read()`` and strand the whole read
+        batch in the PEL (BUG-A7)."""
+        if not fields:
             return {}
+        raw = fields.get(b"payload") or fields.get("payload")
+        try:
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            return json.loads(raw) if raw else {}
+        except (ValueError, TypeError, RecursionError):
+            return {}
+
+    def _collect(self, messages) -> List[Entry]:
+        self._raw = {}
+        out: List[Entry] = []
+        for msg_id, fields in messages or []:
+            mid = _decode(msg_id)
+            self._raw[mid] = fields
+            out.append((mid, self._parse(fields)))
+        return out
 
     def read(self, count: int = 256, block_ms: int = 5000) -> List[Entry]:
         resp = self._client().xreadgroup(self.group, self.consumer, {self.stream: ">"},
                                          count=count, block=block_ms)
-        out: List[Entry] = []
-        for _stream, messages in resp or []:
-            for msg_id, fields in messages:
-                mid = msg_id.decode("utf-8") if isinstance(msg_id, bytes) else msg_id
-                out.append((mid, self._parse(fields)))
-        return out
+        return self._collect([m for _stream, msgs in resp or [] for m in msgs])
+
+    def read_pending(self, count: int = 256) -> List[Entry]:
+        """This consumer's delivered-but-un-acked entries (its PEL), oldest first."""
+        resp = self._client().xreadgroup(self.group, self.consumer, {self.stream: "0"},
+                                         count=count)
+        return self._collect([m for _stream, msgs in resp or [] for m in msgs])
+
+    def claim_stale(self, min_idle_ms: int, count: int = 256) -> List[Entry]:
+        """Entries any consumer of the group has left un-acked for at least
+        ``min_idle_ms``, now claimed by (and pending on) this consumer."""
+        resp = self._client().xautoclaim(self.stream, self.group, self.consumer,
+                                         min_idle_time=int(min_idle_ms), start_id="0-0",
+                                         count=count)
+        if resp and len(resp) > 2 and resp[2]:
+            # Redis 7 drops entries trimmed from the stream out of the PEL itself
+            # and names them here. Nothing can be recovered; say so loudly.
+            log.critical("AUDIT EVENTS LOST: %d pending entr(ies) were trimmed from %s "
+                         "before they were written: %s", len(resp[2]), self.stream,
+                         [_decode(i) for i in resp[2]][:20])
+        return self._collect(resp[1] if resp and len(resp) > 1 else [])
+
+    def is_trimmed(self, msg_id: str) -> bool:
+        """A pending entry whose body is gone from the stream (fields nil)."""
+        return msg_id in self._raw and not self._raw[msg_id]
+
+    def dead_letter(self, msg_id: str, reason: str, attempts: int) -> None:
+        """Copy the entry, raw, to the dead-letter stream, THEN ack it.
+
+        Not atomic: a crash between the two re-delivers the entry and it is
+        diverted twice (same ``source_id``), which is the safe direction."""
+        fields = self._raw.get(msg_id) or {}
+        payload = fields.get(b"payload") or fields.get("payload") or b""
+        self._client().xadd(self.dead_letter_stream, {
+            "payload": payload,
+            "source_stream": self.stream,
+            "source_id": msg_id,
+            "group": self.group,
+            "consumer": self.consumer,
+            "attempts": str(int(attempts)),
+            "reason": reason[:_REASON_MAX],
+            "diverted_at": datetime.now(timezone.utc).isoformat(),
+        })
+        self.ack([msg_id])
+        self._raw.pop(msg_id, None)
 
     def ack(self, msg_ids: List[str]) -> None:
         if msg_ids:
@@ -109,15 +196,21 @@ class AuditConsumer:
         self._conn = None
         self._heads: dict = {}  # per-chain head row_hash cache (§7); reseeds from DB
         self.written = 0   # rows handed to write_batch (pre-dedup)
-        self.dropped = 0   # poison messages that could not be parsed
+        self.dropped = 0   # messages diverted to the dead-letter stream (never written)
         self._schema_ready = False
+        # Pending-entry retry state (BUG-A6). Start by re-reading our own PEL:
+        # whatever was in flight when this consumer last stopped is invisible
+        # to '>' reads.
+        self._replay = True
+        self._next_claim = 0.0
+        self._attempts: dict = {}   # msg id -> failed isolated writes (DB healthy)
+        self._failed = False        # last cycle failed: run_forever backs off
         # The core's accountability pull. Injectable so tests can drive it
         # without a live core; None disables precedence entirely, which is only
         # ever right in a unit test.
         self._cursors = CursorStore()
         self._puller = puller if puller is not None else AccountabilityPuller(
             config, CoreAccountabilityClient(config), self._cursors)
-
     def _conn_get(self):
         if self._conn is None or getattr(self._conn, "closed", False):
             self._conn = self._connect()
@@ -182,27 +275,120 @@ class AuditConsumer:
                               "recording queue events", tenant)
                 raise
 
+    def _db_healthy(self) -> bool:
+        """Does a FRESH connection answer? Decides whether a failed single-row
+        write is that row's fault (counts an attempt) or the database's."""
+        try:
+            conn = self._conn_get()
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+            conn.rollback()
+            return True
+        except Exception:  # noqa: BLE001 — any failure means "not attributable"
+            self._reset_conn()
+            return False
+
+    def _divert(self, source: RedisAuditSource, msg_id: str, reason: str,
+                attempts: int) -> int:
+        """Dead-letter one message. Returns 1 when it was acked, else 0."""
+        log.critical("AUDIT EVENT NOT RECORDED: message %s diverted to %s after %d "
+                     "attempt(s): %s", msg_id, source.dead_letter_stream, attempts,
+                     reason[:_REASON_MAX])
+        try:
+            source.dead_letter(msg_id, reason, attempts)
+        except Exception:
+            log.exception("could not dead-letter audit message %s; it stays pending",
+                          msg_id)
+            self._replay = self._failed = True
+            return 0
+        self._attempts.pop(msg_id, None)
+        self.dropped += 1
+        return 1
+
+    def _parse_all(self, source, entries) -> Tuple[list, int]:
+        """``([(msg_id, row)], n_diverted)``. ANY exception parsing one entry
+        makes it poison — never the batch's problem (BUG-A1/A2)."""
+        rows, diverted = [], 0
+        for msg_id, env in entries:
+            if source.is_trimmed(msg_id):
+                diverted += self._divert(source, msg_id, "entry was trimmed from the "
+                                         "stream before it was written; payload lost", 1)
+                continue
+            try:
+                rows.append((msg_id, parse_envelope(env)))
+            except Exception as e:  # noqa: BLE001 — InvalidEnvelope or a parser bug
+                diverted += self._divert(source, msg_id, f"invalid envelope: {e}", 1)
+        return rows, diverted
+
+    def _process_isolated(self, source: RedisAuditSource, entries: List[Entry]) -> int:
+        """Retry path: one transaction per row, attempts counted per row."""
+        rows, acked = self._parse_all(source, entries)
+        limit = max(1, int(getattr(self.config, "max_write_attempts", 5)))
+        for msg_id, row in rows:
+            try:
+                conn = self._conn_get()
+                self._drain_core_first(conn, [row])
+            except Exception:
+                # The database or the core: not this row's fault, count nothing.
+                log.exception("audit retry: drain/connect failed; %s stays pending", msg_id)
+                self._reset_conn()
+                self._replay = self._failed = True
+                break
+            try:
+                write_batch(conn, [row], self._heads)
+                conn.commit()
+            except Exception as e:
+                self._reset_conn()
+                if not self._db_healthy():
+                    log.exception("audit retry: database unavailable; %s stays pending",
+                                  msg_id)
+                    self._replay = self._failed = True
+                    break
+                n = self._attempts[msg_id] = self._attempts.get(msg_id, 0) + 1
+                log.exception("audit write of message %s failed (attempt %d/%d)",
+                              msg_id, n, limit)
+                if n >= limit:
+                    acked += self._divert(source, msg_id,
+                                          f"write failed {n} times: {e!r}", n)
+                else:
+                    self._replay = self._failed = True
+                continue
+            source.ack([msg_id])
+            self._attempts.pop(msg_id, None)
+            self.written += 1
+            acked += 1
+        return acked
+
     def process(self, source: RedisAuditSource) -> int:
         """Run one read→drain→write→ack cycle. Returns the number of messages acked."""
+        self._failed = False
+        if self._replay:
+            pending = source.read_pending(self.config.read_count)
+            if pending:
+                return self._process_isolated(source, pending)
+            self._replay = False
+        now = time.monotonic()
+        if now >= self._next_claim:
+            self._next_claim = now + max(1, int(getattr(self.config, "claim_interval_s", 60)))
+            try:
+                claimed = source.claim_stale(
+                    getattr(self.config, "claim_min_idle_ms", 300000), self.config.read_count)
+            except Exception:
+                log.exception("audit consumer could not claim idle pending entries")
+                claimed = []
+            if claimed:
+                log.warning("audit consumer claimed %d idle pending entr(ies)", len(claimed))
+                return self._process_isolated(source, claimed)
+
         entries = source.read(self.config.read_count, self.config.read_block_ms)
         if not entries:
             return 0
 
-        rows, valid_ids, poison_ids = [], [], []
-        for msg_id, env in entries:
-            try:
-                rows.append(parse_envelope(env))
-                valid_ids.append(msg_id)
-            except InvalidEnvelope as e:
-                log.error("dropping poison audit message %s: %s", msg_id, e)
-                poison_ids.append(msg_id)
-
-        # Poison can never be written; drop it (ack) with a loud log + counter.
-        if poison_ids:
-            source.ack(poison_ids)
-            self.dropped += len(poison_ids)
-
-        if rows:
+        parsed, acked = self._parse_all(source, entries)
+        if parsed:
+            rows = [r for _mid, r in parsed]
+            valid_ids = [mid for mid, _r in parsed]
             try:
                 conn = self._conn_get()
                 # Drain and append every pending authoritative core record FIRST,
@@ -211,25 +397,34 @@ class AuditConsumer:
                 write_batch(conn, rows, self._heads)
                 conn.commit()
             except Exception:
-                log.exception("audit write failed; not acking %d msg(s) — will retry",
-                              len(valid_ids))
+                log.exception("audit write failed; not acking %d msg(s) — retrying them "
+                              "one by one from the pending list", len(valid_ids))
                 self._reset_conn()  # rollback happens on close; force a fresh conn
-                return len(poison_ids)
+                self._replay = self._failed = True
+                return acked
             source.ack(valid_ids)
             self.written += len(rows)
+            acked += len(valid_ids)
 
-        return len(valid_ids) + len(poison_ids)
+        return acked
 
     def run_forever(self, source: RedisAuditSource, backoff_s: float = 2.0) -> None:
         source.ensure_group()
-        log.info("audit consumer — stream=%s group=%s consumer=%s",
-                 self.config.audit_stream, self.config.audit_group, self.config.consumer_name)
+        log.info("audit consumer — stream=%s group=%s consumer=%s dead-letter=%s",
+                 self.config.audit_stream, self.config.audit_group,
+                 self.config.consumer_name, source.dead_letter_stream)
         while True:
             try:
                 self.process(source)
             except Exception:
                 log.exception("audit consumer cycle failed; backing off %.1fs", backoff_s)
                 self._reset_conn()
+                self._replay = True
+                time.sleep(backoff_s)
+                continue
+            if self._failed:
+                # A pending-list replay does not block; without this a database
+                # outage would spin.
                 time.sleep(backoff_s)
 
 

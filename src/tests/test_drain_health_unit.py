@@ -135,7 +135,7 @@ def test_fuzz_snapshot_scoping_and_verdict():
         rows = []
         for j in range(r.randint(0, 6)):
             tenant = r.choice([f"t{j}", fz.text(r, 10) + str(j), "\x00" + str(j), "a" * 300 + str(j)])
-            age = r.choice([None, 0.0, -5.0, 1.0, 599.0, 601.0, 1e18])  # inf: BUG-A9
+            age = r.choice([None, 0.0, -5.0, 1.0, 599.0, 601.0, 1e18, float("inf")])
             halted = r.choice([None, None, "break"])
             rows.append(_row(tenant, age=age, halted=halted, halted_seq=r.choice([None, 0, 2 ** 63])))
         names = [t[0] for t in rows]
@@ -151,11 +151,11 @@ def test_fuzz_snapshot_scoping_and_verdict():
         assert ok is want, msg
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-A9: is_healthy formats int(age) and raises "
-                   "OverflowError on an infinite age (PG17 intervals can be infinite); /readyz's "
-                   "catch-all then reports the drain as ready")
 def test_an_infinite_age_is_stale_not_an_exception():
+    """BUG-A9 (fixed): int(inf) raised and /readyz's catch-all reported READY."""
     s = {"chains": [], "halted": [], "oldest_pass_age_s": float("inf"), "error": None}
+    assert drain_health.is_healthy(s)[0] is False
+    s["oldest_pass_age_s"] = float("nan")
     assert drain_health.is_healthy(s)[0] is False
 
 

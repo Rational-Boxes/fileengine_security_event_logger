@@ -21,10 +21,10 @@ range, a canonical UUID, an aware ts, detail that round-trips through the hash
 canonicaliser) or is refused as ``InvalidEnvelope`` — the only exception the
 consumer's poison path catches. Anything else aborts the whole read batch.
 
-Inputs the product is KNOWN to mishandle are pinned one by one in
-``test_product_bugs_pinned.py`` (strict xfail) and recognised here by
-``_known_bug`` so the fuzz keeps measuring everything else instead of failing on
-the same bug 200 times. Bounded by FUZZ_ITERATIONS, seeded by FUZZ_SEED.
+The classes the hardening pass found mishandled (BUG-A1..A4: unhashable codes,
+out-of-range numeric ts, NaN in detail, NUL / lone surrogates) are fixed on
+fix/hardening-findings, so they are no longer tolerated here: any of them now
+fails the fuzz. Bounded by FUZZ_ITERATIONS, seeded by FUZZ_SEED.
 """
 from __future__ import annotations
 
@@ -54,28 +54,6 @@ GOOD = {
 }
 FIELDS = list(GOOD) + ["scope", "actor_roles", "target_uid", "target_name", "target_type",
                        "detail", "source_iface", "source_addr", "request_id"]
-
-
-def _unhashable(v) -> bool:
-    try:
-        hash(v)
-        return False
-    except TypeError:
-        return True
-
-
-def _known_bug(env, exc) -> str | None:
-    """Name the pinned product bug this exception is, or None if it is new."""
-    if not isinstance(env, dict):
-        return None
-    for k in ("category", "outcome", "target_type"):
-        if isinstance(exc, TypeError) and _unhashable(env.get(k)):
-            return f"BUG-A1 unhashable {k}"
-    ts = env.get("ts")
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and isinstance(
-            exc, (OverflowError, OSError, ValueError)) and not isinstance(exc, InvalidEnvelope):
-        return "BUG-A2 numeric ts out of range"
-    return None
 
 
 def _strict_json(s: str):
@@ -114,6 +92,16 @@ def _check_row(row: AuditRow, env: dict, msg: str) -> list[str]:
              row.source_iface, row.source_addr, row.request_id, row.tenant]
     if any(t is not None and "\x00" in t for t in texts):
         seen.append("BUG-A4 NUL byte in a text column")
+    for t in texts:
+        if t is not None:
+            try:
+                t.encode("utf-8")
+            except UnicodeEncodeError:
+                seen.append("BUG-A4 lone surrogate in a text column")
+    if row.detail is not None and ("\\u0000" in row.detail or any(
+            "\ud800" <= ch <= "\udfff" for ch in json.dumps(json.loads(row.detail),
+                                                         ensure_ascii=False))):
+        seen.append("BUG-A4 NUL / lone surrogate in detail (JSONB rejects both)")
     # The hash input must always be computable.
     canonical_row(event_id=row.event_id, ts=row.ts, category=row.category, action=row.action,
                   outcome=row.outcome, actor=row.actor, actor_roles=row.actor_roles,
@@ -162,7 +150,6 @@ def test_fuzz_parse_envelope_rows_fit_the_table_or_are_refused():
     salt = "envelope"
     r = fz.rng(salt)
     outcomes = {"row": 0, "refused": 0}
-    known = {}
     for i in range(fz.iterations()):
         env = _mutated_envelope(r) if r.random() < 0.9 else fz.wrong_type(r)
         # Envelopes arrive as JSON off the Redis stream: only JSON-representable
@@ -177,17 +164,14 @@ def test_fuzz_parse_envelope_rows_fit_the_table_or_are_refused():
         except InvalidEnvelope:
             outcomes["refused"] += 1
             continue
-        except Exception as e:  # noqa: BLE001 — classify, then fail if new
-            bug = _known_bug(env, e)
-            assert bug, f"{type(e).__name__}: {e} escaped parse_envelope {msg}"
-            known[bug] = known.get(bug, 0) + 1
-            continue
+        except Exception as e:  # noqa: BLE001 — anything else aborts a batch
+            raise AssertionError(f"{type(e).__name__}: {e} escaped parse_envelope {msg}")
         outcomes["row"] += 1
-        for bug in _check_row(row, env, msg):
-            known[bug] = known.get(bug, 0) + 1
+        bugs = _check_row(row, env, msg)
+        assert not bugs, f"{bugs} {msg}"
     # Both branches must have been exercised, or the fuzz measured nothing.
     if fz.iterations() >= 50:
-        assert outcomes["row"] > 0 and outcomes["refused"] > 0, (outcomes, known)
+        assert outcomes["row"] > 0 and outcomes["refused"] > 0, outcomes
 
 
 def test_fuzz_oversized_fields_are_truncated_to_the_column_width():
@@ -231,8 +215,7 @@ def test_fuzz_numeric_and_iso_ts_round_trip():
 
 def test_fuzz_core_record_mapping_never_carries_a_name_and_keeps_tenancy():
     """``puller._to_audit_row``: every mapped row is scoped right and holds no
-    name. Column WIDTHS are pinned separately (BUG-A5): today they are not
-    bounded on this path."""
+    name, and every bounded column fits its width (BUG-A5, fixed)."""
     from audit_service.puller import _to_audit_row
     from .test_accountability import make_record
     salt = "core-record"
@@ -244,12 +227,18 @@ def test_fuzz_core_record_mapping_never_carries_a_name_and_keeps_tenancy():
                           category=r.choice(["authorization", "identity", "destruction",
                                              "lifecycle", "unknown", ""]),
                           target_type=r.choice(["acl", "file", "tenant", "bogus", ""]),
-                          global_tenant=glob)
+                          global_tenant=glob,
+                          source_iface=r.choice(["grpc", "", "cli:e2e_1790112576", "i" * 300]),
+                          source_addr=r.choice(["10.0.0.7", "", "a" * 65, "a" * 1000]),
+                          target_uid=r.choice(["f4c1a2", "", "u" * 64, "u" * 65]))
         tenant = None if r.random() < 0.3 else r.choice(["acme", "beta"])
         msg = fz.where(salt, i, (tenant, glob, rec.category))
         row = _to_audit_row(rec, tenant)
         assert row.target_name is None, msg
         assert len(row.action) <= 32 and len(row.actor) <= 255, msg
+        for col, width in (("source_iface", 16), ("source_addr", 64), ("target_uid", 64)):
+            v = getattr(row, col)
+            assert v is None or len(v) <= width, f"{col} {msg}"
         assert row.category in codes.CATEGORY.values(), msg
         if tenant is None:
             assert row.scope == "global" and row.tenant == (glob or None), msg

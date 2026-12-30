@@ -88,6 +88,19 @@ class Config:
         self.rules_group = _env("AUDIT_RULES_GROUP", "audit-rules")
         self.read_count = _int("AUDIT_READ_COUNT", 256)
         self.read_block_ms = _int("AUDIT_READ_BLOCK_MS", 5000)
+        # Pending-entry retry (BUG-A6). A failed write leaves its messages in the
+        # group's pending list; the consumer re-reads its own list ('0') at start
+        # and after any failed cycle, and every AUDIT_CLAIM_INTERVAL_S claims
+        # entries ANY consumer of the group left idle for AUDIT_CLAIM_MIN_IDLE_MS
+        # (a renamed or dead writer). An entry whose own write keeps failing while
+        # the database is otherwise healthy is diverted, after
+        # AUDIT_MAX_WRITE_ATTEMPTS, to AUDIT_DEAD_LETTER_STREAM — never trimmed,
+        # never dropped — so it cannot block the stream forever.
+        self.max_write_attempts = max(1, _int("AUDIT_MAX_WRITE_ATTEMPTS", 5))
+        self.claim_min_idle_ms = max(1, _int("AUDIT_CLAIM_MIN_IDLE_MS", 300000))
+        self.claim_interval_s = max(1, _int("AUDIT_CLAIM_INTERVAL_S", 60))
+        self.dead_letter_stream = _env("AUDIT_DEAD_LETTER_STREAM",
+                                       self.audit_stream + ":dead")
 
         # --- Postgres: the CORE database (tenant schemas + audit_log live here) ---
         self.pg_host = _env("FILEENGINE_PG_HOST", "localhost")
