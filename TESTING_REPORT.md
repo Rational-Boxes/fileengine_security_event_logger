@@ -265,3 +265,31 @@ Deploy notes:
   upper-case or hyphenated tenants. After deploying, watch the dead-letter stream.
 * `GET /v1/audit?tenant=...` and the other tenant-parameter routes answer 400 for
   a non-name. The console and SPA send plain tenant ids. No env key changes.
+
+## Found in the dev-stack integration run (2026-12-30)
+
+- **The audit writer could not reconnect while the poller held the cursor
+  table.**
+  - Cause: `CursorStore.ensure_schema` ran `ALTER TABLE accountability_cursor
+    ADD COLUMN IF NOT EXISTS ...` on every connect. That statement takes ACCESS
+    EXCLUSIVE even when the column exists. The poller's `drain_all` holds the
+    table for one transaction over every tenant, which takes minutes with
+    thousands of dev tenants.
+  - Effect: the new retry path reconnects after each failure, so the ALTER
+    queued, hit the 10 s statement timeout, reconnected and queued again. About
+    157k entries sat pending and none were written.
+  - Fix: check `to_regclass` and `information_schema.columns` first, and run
+    only the missing DDL. Measured with a held ROW EXCLUSIVE lock: the old code
+    failed with LockNotAvailable after 2.0 s, the new code returned in 0.01 s.
+  - Covered by `test_cursor_schema_lock.py` (6 unit tests plus 1 live test) and
+    mutants **A45** and **A46** (both killed).
+- **Open:** `drain_all` runs every tenant in ONE transaction, holding locks on
+  `accountability_cursor` and `audit_log_global` for the whole pass. Harmless
+  with 5 production tenants, but slow on the dev DB. Committing per tenant
+  would shorten the lock window.
+- **Dead-lettered by design:** 2,878 backlog entries from 2026-08-27 (denied
+  `accountability_read` events with `scope=tenant` and `tenant="*global*"`) now
+  go to `fileengine:audit:dead` as "tenant is not a tenant name". Before this
+  change they would have targeted the nonexistent schema `tenant_global`, so
+  none was ever stored. If they should be kept, the core would emit that event
+  with `scope=global`.
