@@ -119,7 +119,7 @@ All are seeded and bounded. "x/4" means `FUZZ_ITERATIONS // 4`, because each cas
 | `verify_jwt` signed well-formed claims | 200 | random tenants/roles, list-shaped roles without audience | pass |
 | `has_audit_read` grant rule | 200 | homoglyph/case/space/NUL role variants, reserved names, blank/None/traversal tenants | pass |
 
-## Product bugs found (pinned `xfail(strict=True)` in `test_product_bugs_pinned.py`)
+## Product bugs found (were pinned `xfail(strict=True)` in `test_product_bugs_pinned.py`; all resolved, see below)
 
 | id | bug | impact |
 |---|---|---|
@@ -133,7 +133,7 @@ All are seeded and bounded. "x/4" means `FUZZ_ITERATIONS // 4`, because each cas
 | BUG-A8 | Signed tokens: `exp: "nan"` never expires. A non-numeric `exp`, a non-object payload or non-list roles give a 500, not a 401. | Needs the signing secret, so low severity. |
 | BUG-A9 | `is_healthy` raises `OverflowError` on an infinite age (`int(inf)`), and readyz's catch-all then reports the drain as ready. | Edge case (PG17 infinite intervals). |
 
-**Suspected, not verified (no database):** JSONB normalises numbers, so `1e20` reads back
+**Suspected, not verified (no database), since CONFIRMED and fixed (BUG-A10 below):** JSONB normalises numbers, so `1e20` reads back
 as `100000000000000000000`. If so, `canonical_json(detail)` at verify time would differ
 from the text hashed at insert, and a row whose detail holds an exponent-form float would
 be reported as tampered. Check this on a live Postgres before relying on it.
@@ -150,3 +150,83 @@ anchor" (`after_seq or -1`); real seqs are ≥ 1.
 * Bound the accountability mapping to the column widths (A5), and decide whether over-long
   values are truncated or refused.
 * Scope `test_global_chain_is_locked_too` to its own rows.
+
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+Every strict-xfail pin above is now an ordinary passing test asserting the correct
+behaviour. None were deleted.
+
+| id | fix (file: one line) |
+|---|---|
+| BUG-A6 | `consumer.py`: re-reads its own PEL (`XREADGROUP 0`) at start and after any failed cycle. Every `AUDIT_CLAIM_INTERVAL_S` it XAUTOCLAIMs entries idle for `AUDIT_CLAIM_MIN_IDLE_MS` (the folder_actions `claim_stale` pattern). Retried rows are written one per transaction. A row whose write fails while a fresh connection still answers `SELECT 1` counts an attempt, and after `AUDIT_MAX_WRITE_ATTEMPTS` it goes to `AUDIT_DEAD_LETTER_STREAM` (raw payload, reason, attempts; CRITICAL log). A DB or core outage counts nothing. `run_forever` backs off after a failed cycle. |
+| BUG-A1 / A2 | `envelope.py`: `_code()` maps an unhashable code to "unknown". A non-finite or out-of-range numeric ts is `InvalidEnvelope`. `consumer._parse_all` also treats ANY parser exception as poison for that entry alone, dead-lettered. |
+| BUG-A7 | `consumer.RedisAuditSource._parse`: undecodable bytes or JSON give `{}` (poison), never a `read()` failure. The raw bytes are kept in the dead-letter entry. |
+| BUG-A3 | `envelope._clean_json`: NaN/Infinity anywhere in detail is `InvalidEnvelope`. A deeply nested detail (RecursionError) is too. |
+| BUG-A4 | `envelope._clean`: NUL and lone surrogates are replaced with U+FFFD in every text column and in every detail key and string. They are REFUSED in `tenant`, because a rewritten tenant would route to another schema. |
+| BUG-A5 | `puller._to_audit_row`: `target_uid`, `source_iface` and `source_addr` are clamped to 64, 16 and 64 characters. |
+| BUG-A8 | `auth.py`: `_exp_seconds` refuses a non-finite, non-numeric or bool exp. A non-object payload or non-list role values are `AuthError` (401). Both the tenant and the console paths are covered. |
+| BUG-A9 | `drain_health.is_healthy`: an infinite or NaN age reports NOT ready, with no exception. |
+| BUG-A10 (new, was "suspected") | `envelope._clean_json`: a detail float of 1e16 or more is stored as the integer JSONB prints back. Measured on the dev Postgres: `'{"big":1e+20}'::jsonb` reads back as `100000000000000000000`, so the row verified as TAMPERED. A live regression test now runs `verify_chain` over such a row. |
+
+Also: `AUDIT_CONTRACT.md` "Delivery semantics" now describes the retry and the
+dead-letter stream. The test fake (`_FakeRedis`) gained XAUTOCLAIM and XADD. The
+envelope fuzz no longer tolerates the A1–A4 classes, and now also fails on lone
+surrogates and NUL in detail. The core-record fuzz now asserts the A5 widths.
+
+New mutants A24–A37 cover the fixes. A01, A19, A22 and A23 were re-pointed at the
+changed code. **Final run: 37/37 killed.**
+
+### Test counts after
+
+| run | passed | failed | skipped |
+|---|---|---|---|
+| offline (PG/Redis unreachable) | 510 | 0 | 149 (all "not reachable" live suites) |
+| live: dev Postgres :5434 + Redis :6379 (`.env`) | 641 | 0 | 18 |
+| live S3 variants: dev MinIO :9000, throwaway bucket `fixverify-audit-<ts>`, created and deleted (43 objects) | 32 (retention files) | 0 | 2 |
+| fuzz, default seed + `FUZZ_ITERATIONS=1000` with seeds 7 and 99 | 22 each | 0 | 0 |
+
+Live therefore: everything ran except the 2 `test_global_chain_lifecycle` cases. They
+drop partitions of the SHARED `public.audit_log_global` and stay opt-in
+(`AUDIT_TEST_DISPOSABLE_DB=1`), so they were not run against the shared dev DB.
+`scripts/e2e_*.py` need the core and were not run (the core is stopped). New live
+tests: pending-list replay after a transient DB failure; dead-lettering plus
+XAUTOCLAIM on real Redis; NUL and surrogates stored, with the 1e20 detail verifying.
+
+### Deploy notes
+
+* New optional env keys, all defaulted: `AUDIT_MAX_WRITE_ATTEMPTS` (5),
+  `AUDIT_CLAIM_MIN_IDLE_MS` (300000), `AUDIT_CLAIM_INTERVAL_S` (60), and
+  `AUDIT_DEAD_LETTER_STREAM` (`<FILEENGINE_AUDIT_STREAM>:dead`, i.e.
+  `fileengine:audit:dead`). Nothing is refused at startup.
+* On the first start after deploy, the consumer REPLAYS whatever is in
+  `audit-writer`'s pending list. If production has stranded entries from earlier
+  failed writes (BUG-A6), they will now be written, or dead-lettered if they cannot
+  be. Check `XPENDING fileengine:audit audit-writer` before deploying, and watch the
+  dead-letter stream and the CRITICAL "AUDIT EVENT NOT RECORDED" log afterwards.
+  Nothing trims the dead-letter stream.
+* A core record whose `source_iface` is over 16 characters is now written,
+  truncated. The dev drain stall (`cli:e2e_1790112576`) should clear by itself.
+* Tokens with a malformed `exp` (`"nan"`, a non-number) or a non-list role value
+  are now refused with 401. Before, they were accepted forever or gave a 500. No
+  issuer in the workspace sends those shapes.
+
+### Still open
+
+* `puller._to_audit_row` canonicalises the core's own `detail` with the same
+  float form. A core detail holding a float of 1e16 or more would hit BUG-A10 on
+  the accountability path. Whether the core ever emits such floats was not checked,
+  so this was left alone;
+  the fix is to route it through `envelope._clean_json`.
+* The dead-letter stream has no reader or replay tool. Re-publishing an entry is
+  manual (`XADD fileengine:audit * payload <payload>` after fixing it).
+* Attempt counts are in memory. A restart resets them, which allows up to
+  `AUDIT_MAX_WRITE_ATTEMPTS` more tries per restart. That is bounded, not lossy.
+* `test_chain_concurrency_live.py` still verifies the whole shared global table
+  (recommendation above unchanged). It passed on dev today.
+
+### Decisions needed
+
+None. Replacing NUL and surrogates, rather than refusing them, follows the
+module's stated rule that a security event must not be lost over one bad
+character. Refusing them in `tenant` follows from schema routing.
