@@ -231,3 +231,37 @@ XAUTOCLAIM on real Redis; NUL and surrogates stored, with the 1e20 detail verify
 None. Replacing NUL and surrogates, rather than refusing them, follows the
 module's stated rule that a security event must not be lost over one bad
 character. Refusing them in `tenant` follows from schema routing.
+
+## Resolved: decision 1, the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+`. A case variant is lower-cased first, and the value must be ASCII
+(otherwise `str.lower` folds KELVIN SIGN U+212A onto `k`). Anything else fails closed
+and is never passed through. `naming.valid_tenant_name` is a verbatim copy of the
+helper in the doors' shared `tenant_access.py`.
+
+| where | change (file: one line) |
+|---|---|
+| API `tenant` query parameter (all nine routes: query, export, verify, incidents, incident status, rules get/put/delete/validate) | `api.tenant_param` dependency: absent or blank keeps its meaning (cross-tenant), a tenant name is lower-cased, anything else is **400** `tenant is not a valid tenant name` |
+| queued envelope, `scope=tenant` | `envelope.parse_envelope`: the tenant must pass the rule and is lower-cased. Otherwise `InvalidEnvelope`, so the entry is **dead-lettered** (kept with a CRITICAL log, never dropped) instead of written to a schema a rewrite would pick |
+| `scope=global` envelopes | unchanged: their `tenant` is a data column, not a schema selector |
+| `naming.schema_for_tenant` | **unchanged on purpose**. The puller drains every tenant in the core's registry, which still holds legacy ids such as `filenginetest-drive`. The core named that schema `tenant_filenginetestdrive`, and refusing the id here would stop its accountability history being recorded. Request-borne names are checked before they reach it |
+
+Tests: `src/tests/test_tenant_name_rule.py` (51; includes a fuzz target against an
+independent oracle and a dead-letter test through the consumer). Mutants A39–A44 were
+added. **Mutation run: 44/44 killed.**
+
+Counts after: 696 passed, 0 failed, 18 skipped (live on dev Postgres :5434 + Redis
+:6379; the skips are the 16 S3 variants and 2 opt-in). The S3 variants ran on dev MinIO
+in a throwaway bucket, which was created and then deleted: 32 passed, 2 opt-in
+skipped. Fuzz at `FUZZ_ITERATIONS=1000` on seeds 7 and 99: 23 passed each.
+
+Deploy notes:
+* A tenant-scoped audit event whose `tenant` is not a tenant name (a hyphen, a dot,
+  a space, non-ASCII) is now dead-lettered to `fileengine:audit:dead` with a CRITICAL
+  log, not written. Before, it was routed to the stripped schema name, possibly
+  another tenant's. A case-variant tenant (`Acme`) now goes to `tenant_acme`, where
+  before it was routed to a quoted `"tenant_Acme"`, a schema that does not exist. Before deploying, check that no publisher sends
+  upper-case or hyphenated tenants. After deploying, watch the dead-letter stream.
+* `GET /v1/audit?tenant=...` and the other tenant-parameter routes answer 400 for
+  a non-name. The console and SPA send plain tenant ids. No env key changes.
