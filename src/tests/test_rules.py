@@ -221,7 +221,8 @@ def test_auto_disable_on_an_auth_rule_with_any_outcome_is_refused_too():
 def test_auto_disable_on_auth_ok_is_allowed():
     # A success is the account's own action (e.g. a sequence sealed by
     # login_success is still refused, because its primary is denied).
-    Rule(**{**_AD, "category": "auth", "action": "token_refresh", "outcome": "ok"})
+    r = Rule(**{**_AD, "category": "auth", "action": "token_refresh", "outcome": "ok"})
+    assert r.response == "auto_disable" and r.outcome == "ok"
 
 
 def test_a_sequence_whose_primary_is_auth_denied_is_refused():
@@ -232,8 +233,9 @@ def test_a_sequence_whose_primary_is_auth_denied_is_refused():
 
 def test_the_same_shapes_are_fine_for_flag_and_alert():
     for resp in ("flag", "alert"):
-        Rule(**{**_AD, "response": resp, "group_by": "source_addr"})
-        Rule(**{**_AD, "response": resp, "category": "auth", "outcome": "denied"})
+        assert Rule(**{**_AD, "response": resp, "group_by": "source_addr"}).response == resp
+        assert Rule(**{**_AD, "response": resp, "category": "auth",
+                       "outcome": "denied"}).response == resp
 
 
 def test_from_dict_refuses_an_invalid_auto_disable():

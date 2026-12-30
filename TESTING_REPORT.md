@@ -1,0 +1,152 @@
+# audit_service — testing report (2026-12-30)
+
+Branch `test/hardening-mutation-fuzz`, cut from local `main` (6a9adfd). Tests only:
+no file under `src/audit_service/` was changed.
+
+## Scope and how to run
+
+```sh
+PYTHONPATH=src python3 -m pytest src/tests -q                  # whole suite
+python3 src/tests/mutation/run_mutations.py                    # mutation harness (all cases)
+python3 src/tests/mutation/run_mutations.py A05 A08            # selected cases; --list to list
+FUZZ_ITERATIONS=1000 FUZZ_SEED=7 PYTHONPATH=src python3 -m pytest src/tests -q -k fuzz
+```
+
+* `FUZZ_ITERATIONS` (default 200) bounds every fuzz loop; `FUZZ_SEED` (default 20261230)
+  seeds it. Every fuzz failure message carries the seed and iteration index.
+* The mutation harness refuses to start if a target file has uncommitted changes. It runs
+  the selected tests once unmutated (a failing baseline is reported as ERROR, not as a
+  kill), applies one mutant, runs them again, and restores the original bytes in
+  `try/finally` and on SIGINT/SIGTERM. It runs with `PYTHONDONTWRITEBYTECODE=1` and
+  deletes the target's `.pyc`. Reason: a mutant and its original are often the same
+  size, and a restore within the same second left Python running the cached MUTANT
+  bytecode. That happened once while the harness was being built, and later baselines
+  failed against source that was already clean.
+
+## Baseline vs after
+
+| | passed | failed | skipped | xfailed (strict) |
+|---|---|---|---|---|
+| baseline (`main`) | 433 | 0 | 146 | 0 |
+| after | 477 | 0 | 146 | 23 |
+
+**Not run:** the 146 skips are all live suites. The brief said Postgres :5434 and
+Redis :6379 were up, but they were not: no `postgres-db-1` or Redis container exists, and
+both ports refuse connections. They were left stopped, as the brief requires. Every skip
+reason was checked and is truthful: `Postgres not reachable` / `Redis not reachable`, plus
+`test_global_chain_lifecycle`, which is opt-in. Its reason now names its switch,
+`AUDIT_TEST_DISPOSABLE_DB=1`.
+
+Live suites that need Postgres (+Redis): `test_accountability_retention_live`,
+`test_api_live`, `test_chain_concurrency_live`, `test_chain_live`, `test_consumer_live`
+(Redis), `test_drain_health`, `test_publisher` (Redis), `test_puller`, `test_queue_live`,
+`test_rechain_live`, `test_retention_lifecycle_live` (also `AUDIT_TEST_S3_*`),
+`test_security_live`, `test_writer_live`. `scripts/e2e_*.py` need the whole stack and were
+not run.
+
+## Short-circuit findings
+
+| file:line (original) | problem | fix |
+|---|---|---|
+| `test_chain_tamper.py:54-66` | `_verify` was the test's own copy of the linkage rule ("mirrors verify.verify_chain"), so all 5 tests checked that copy. With the production `ChainWalker` link check deleted they still passed (5 passed, measured). | `_verify` now drives `chain.ChainWalker`, the walker `verify_chain` and the archiver use. Delete/reorder now assert the exact broken seq. Under the same mutant, 3 fail. |
+| `test_hashing.py:37` | `_canon() == _canon()` only shows that one process agrees with itself. | Added `test_canonical_row_and_genesis_hash_are_pinned`: the exact canonical bytes and SHA-256, plus the check that prev_hash is prepended. |
+| `test_health_endpoints.py:45` | `/readyz` test accepts either 200 or 503, so it could not catch a wrong verdict. | Kept as a "well-formed" test. Added 3 deterministic readyz tests: DB down → 503; healthy → 200; halted chain → 503 (`test_drain_health_unit.py`). |
+| `test_consumer_live.py:118` | "redelivery" test re-reads the pending list (`'0'`) itself. The product never does that (BUG-A6), so the test measures only the writer's idempotency. | Docstring corrected. The product behaviour is pinned hermetically. |
+| `test_drain_health.py` (all), `test_consumer_live.py` (all) | The only tests of drain-health scoping, the healthy verdict and the consumer's ack discipline are live-only. Without infra, mutants A13–A15 and A22–A23 survived. | `test_drain_health_unit.py` (fake cursor: tenant filter SQL, empty selection, halt and stale independence, boundary) and `test_consumer_unit.py` (fake consumer group with a pending list). |
+| `test_envelope.py:95` | Truncation was tested only for `actor`/`action`. The `_s` width cap on `target_uid`/`source_iface`/`source_addr`/`request_id` was untested, and A01 survived. | `test_fuzz_oversized_fields_are_truncated_to_the_column_width`. |
+| `test_accountability.py:238` | The duplicate-record test is also caught by the ts guard, so it never isolated the seq-contiguity check (A05 survived). | `test_a_reused_seq_is_an_integrity_break_even_when_ts_and_link_are_valid`. |
+| (none) | The bool-ts guard had no test (A04). | `test_a_boolean_ts_is_refused_not_read_as_epoch_0_or_1`. |
+| `test_rules.py:221,233` | No assertion: the tests passed as long as the constructor did not raise. | Assert the constructed rule's fields. |
+| `test_retention_lifecycle_live.py:286` | Skip reason did not say how to opt in. | Names `AUDIT_TEST_DISPOSABLE_DB=1`. |
+| `test_chain_concurrency_live.py:215` (not changed) | Verifies the WHOLE shared `audit_log_global`, so rows left by other suites can fail it (false failure, the shared-DB trap). | Not changed: it is live-only and could not be run here. Recommendation: scope it to the rows it wrote, or run it on a disposable DB. |
+| `test_accountability.py:163,168,182` (reviewed, OK) | No `assert`. | Acceptable: `verify_batch` raises on any break, so a regression fails the test. |
+
+## Mutation results (23 cases, final run: 23 killed / 0 survived)
+
+"Pre-existing" shows whether the tests on `main` killed the mutant, with only the
+selectors that existed before this pass.
+
+| id | file | mutation | killing test(s) | pre-existing | final |
+|---|---|---|---|---|---|
+| A01 | envelope.py | drop `_s` width truncation | test_fuzz_envelope (widths) | survived | killed |
+| A02 | envelope.py | tenant scope check flipped to global | test_envelope | killed | killed |
+| A03 | envelope.py | stop dropping `target_name` | test_envelope | killed | killed |
+| A04 | envelope.py | bool ts guard off | test_envelope (new bool test) | survived | killed |
+| A05 | accountability.py | seq `!=` → `>` (reuse accepted) | test_accountability (new reuse test) | survived | killed |
+| A06 | accountability.py | ts `<=` → `<` | test_accountability | killed | killed |
+| A07 | accountability.py | StaleRead skipped on an empty read | test_accountability | killed | killed |
+| A08 | chain.py | link check dropped | test_chain_tamper (rewritten), fuzz | survived | killed |
+| A09 | chain.py | seq `<=` → `<` (repeat accepted) | test_fuzz_chain_retention | survived | killed |
+| A10 | retention.py | holding no longer lowers the bound | test_retention_unit | killed | killed |
+| A11 | retention.py | 0-month window accepted | test_retention_unit | killed | killed |
+| A12 | retention.py | cutoff off by one month | test_retention_unit | killed | killed |
+| A13 | drain_health.py | halted cursor counted as stale | test_drain_health_unit | survived* | killed |
+| A14 | drain_health.py | tenant filter dropped | test_drain_health_unit | survived* | killed |
+| A15 | drain_health.py | `>` → `>=` stale boundary | test_drain_health_unit | survived* | killed |
+| A16 | auth.py | AUDIT_READ uses union of all tenants | test_audit_read_gate | killed | killed |
+| A17 | auth.py | blank tenant treated as tenant | test_audit_read_gate | killed | killed |
+| A18 | auth.py | JWT `alg` check off | test_auth / console tokens | killed | killed |
+| A19 | auth.py | expiry leeway ×1000 | test_auth | killed | killed |
+| A20 | naming.py | schema name cap 63 → 64 | test_naming | killed | killed |
+| A21 | puller.py | global/tenant scope swapped | test_accountability | killed | killed |
+| A22 | consumer.py | poison never acked | test_consumer_unit | survived* | killed |
+| A23 | consumer.py | un-committed rows acked | test_consumer_unit | survived* | killed |
+
+\* The live suites would probably kill these where Postgres and Redis exist. That was
+not verified here.
+
+No equivalent mutants were kept. One candidate was rejected as equivalent: removing
+`strip_reserved_roles` in `has_audit_read`. A reserved `admin_role` is already refused
+earlier in the function, and a non-reserved one is unaffected by the strip.
+
+## Fuzz targets
+
+All are seeded and bounded. "x/4" means `FUZZ_ITERATIONS // 4`, because each case there is slower.
+
+| target (test) | iterations | out-of-range classes mixed in | result |
+|---|---|---|---|
+| `parse_envelope`: row fits the table or `InvalidEnvelope` (`test_fuzz_envelope`) | 200 | missing fields, wrong types, unhashables, huge ints 2**63/2**64, NaN/±inf, 100k strings, NUL, lone surrogates, traversal, homoglyphs, deep JSON (500), bad ISO dates | pass (pinned classes A1–A4 recognised, all else must hold) |
+| bounded-field truncation at width−1/width/width+1/10×/100k | 200 | empty, max+1, 100k | pass |
+| numeric/ISO ts round-trip | 200 | epoch 0 … 2100, fractional | pass |
+| `puller._to_audit_row` scope/name/detail | 200 | 300-char actor/tenant, unknown category/target types, seq up to 2**62 | pass (widths = BUG-A5) |
+| `ChainWalker`: single tamper reported at exact seq | 200 | empty chains, anchors at 0/2**62, content/link/forgery/delete/swap/replay/anchor mismatch | pass |
+| `verify_batch` | 200 | seq bases 1…2**62, ts 0, split resumes, gap/ts/link/content/dup/stale | pass |
+| `select_droppable` seq-prefix (exact expected held set) | 200 | empty days, late rows, seq bases up to 2**63−10k, 0–14 partitions | pass |
+| `cutoff_for` | 200 + params | months 0, −1, −2**63, −2**64, 2**63, 2**64, years 2…9998 | pass |
+| drain `snapshot` + `is_healthy` scoping | 200 | hostile tenant names (NUL, 300 chars), negative/huge ages, empty selection, absent tenants | pass (inf age = BUG-A9) |
+| consumer batches ack exactly once | x/4 | non-dict JSON, bad codes, 100k event ids, empty batches | pass |
+| `verify_jwt` forged/unsigned | 200 | wrong key, alg none/HS512/None, extra/missing segments, 100k, NUL, flipped sig byte, random bytes | pass |
+| `verify_jwt` signed well-formed claims | 200 | random tenants/roles, list-shaped roles without audience | pass |
+| `has_audit_read` grant rule | 200 | homoglyph/case/space/NUL role variants, reserved names, blank/None/traversal tenants | pass |
+
+## Product bugs found (pinned `xfail(strict=True)` in `test_product_bugs_pinned.py`)
+
+| id | bug | impact |
+|---|---|---|
+| BUG-A1 | An unhashable `category`/`outcome`/`target_type` raises `TypeError`, not `InvalidEnvelope`. | `process()` aborts before ANY ack, so every valid event in that read batch is lost (with A6). |
+| BUG-A2 | A numeric `ts` outside time_t range, or NaN/inf, raises `OverflowError`/`ValueError`. | Same as A1. |
+| BUG-A3 | NaN/Infinity in `detail` is canonicalised to the bare token `NaN`. | A JSONB insert rejects it, so the batch fails (Postgres behaviour; not re-verified here). |
+| BUG-A4 | A NUL byte in a text field is accepted. | PG text rejects NUL, so the batch fails. |
+| BUG-A5 | `puller._to_audit_row` copies `source_iface` (VARCHAR 16), `source_addr` and `target_uid` (64) unbounded. | The known dev drain stall since 2026-09-22 (`cli:e2e_1790112576`, 18 chars) retries forever. |
+| BUG-A6 | A failed write is never retried. `RedisAuditSource.read` only reads `'>'` and nothing ever re-reads the pending list, so the docstring's "retried on the next delivery" does not happen. | Any transient DB error silently drops the batch's security events (they stay in the PEL). **Highest severity.** |
+| BUG-A7 | A non-UTF-8 payload raises `UnicodeDecodeError` inside `read()`. | The whole read batch is lost to the PEL. |
+| BUG-A8 | Signed tokens: `exp: "nan"` never expires. A non-numeric `exp`, a non-object payload or non-list roles give a 500, not a 401. | Needs the signing secret, so low severity. |
+| BUG-A9 | `is_healthy` raises `OverflowError` on an infinite age (`int(inf)`), and readyz's catch-all then reports the drain as ready. | Edge case (PG17 infinite intervals). |
+
+**Suspected, not verified (no database):** JSONB normalises numbers, so `1e20` reads back
+as `100000000000000000000`. If so, `canonical_json(detail)` at verify time would differ
+from the text hashed at insert, and a row whose detail holds an exponent-form float would
+be reported as tampered. Check this on a live Postgres before relying on it.
+Cosmetic: `ChainWalker` names a non-positive seq with no anchor "predates the archive
+anchor" (`after_seq or -1`); real seqs are ≥ 1.
+
+## Remaining gaps and recommendations
+
+* Run the live suites on a disposable Postgres + Redis. The writer, the puller, retention
+  and the API query paths are only exercised there.
+* Fix A6 first. Read `'0'` (or XAUTOCLAIM) at startup and after a failed cycle. Then
+  treat A1/A2/A4/A7 as poison: catch any exception per message in `process()`, and decode
+  with errors handled.
+* Bound the accountability mapping to the column widths (A5), and decide whether over-long
+  values are truncated or refused.
+* Scope `test_global_chain_is_locked_too` to its own rows.

@@ -37,6 +37,19 @@ def test_canonical_row_is_deterministic():
     assert _canon() == _canon()
 
 
+def test_canonical_row_and_genesis_hash_are_pinned():
+    """``_canon() == _canon()`` only proves one process agrees with itself. Every
+    stored row_hash depends on these exact bytes, so pin them: a change to field
+    order, separators, the ts unit or null handling fails here instead of
+    turning every historical row into a reported tamper."""
+    assert _canon() == (b'["11111111-1111-1111-1111-111111111111",1783684800000000,0,'
+                        b'"read",0,"alice",null,"f1",null,0,null,"grpc",null,null,null]')
+    assert compute_row_hash(None, _canon()).hex() == (
+        "71ba628f18857f56dca6a301590e2631387d725a428f25ffda7a78e9ac34aba3")
+    # prev_hash really is prepended (not ignored) once there is one.
+    assert compute_row_hash(b"\x00" * 32, _canon()) != compute_row_hash(None, _canon())
+
+
 def test_canonical_row_changes_with_any_field():
     base = _canon()
     assert _canon(actor="bob") != base

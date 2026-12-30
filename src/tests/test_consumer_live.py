@@ -117,7 +117,12 @@ def test_poison_message_is_dropped_not_blocking(test_stream, redis_client, pg_co
 
 def test_redelivery_via_reprocess_is_idempotent(test_stream, redis_client, pg_conn, audit_schema):
     """Simulate crash-before-ack: read without acking, then reprocess the pending
-    entry — the row must not double-insert."""
+    entry — the row must not double-insert.
+
+    NOTE (2026-12-30 review): this measures the WRITER's idempotency only. The
+    re-read of the pending list ('0') is done by the test itself; the product's
+    RedisAuditSource reads only '>' and never redelivers — pinned as BUG-A6 in
+    test_product_bugs_pinned.py."""
     schema = schema_for_tenant(audit_schema)
     stream = test_stream.audit_stream
     env = _env(audit_schema)

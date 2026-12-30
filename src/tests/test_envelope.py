@@ -134,3 +134,11 @@ def test_dropping_the_name_does_not_drop_the_event():
                           "target_name": "sensitive.pdf"})
     assert row.action == "erase" and row.actor == GOOD["actor"]
     assert row.target_name is None
+
+
+@pytest.mark.parametrize("ts", [True, False])
+def test_a_boolean_ts_is_refused_not_read_as_epoch_0_or_1(ts):
+    # bool is an int subclass: without the explicit guard True became
+    # 1970-01-01T00:00:01Z, a plausible-looking but invented occurrence time.
+    with pytest.raises(InvalidEnvelope, match="bad ts"):
+        parse_envelope({**GOOD, "ts": ts})

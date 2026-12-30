@@ -242,6 +242,23 @@ def test_a_duplicated_record_is_an_integrity_break():
         verify_batch("acme", records, last_seq=None, last_hash=None, last_ts_micros=None)
 
 
+def test_a_reused_seq_is_an_integrity_break_even_when_ts_and_link_are_valid():
+    """The duplicate test above is also caught by the ts guard, so it never
+    isolated the seq check (a ``>`` instead of ``!=`` survived mutation). Here
+    the second record reuses seq 2 with a LATER ts and a correct link and hash:
+    only the contiguity rule can see it."""
+    first = make_chain(2)
+    reuse = make_record(seq=2, ts_micros=first[-1].ts_micros + 10, prev_hash=first[-1].hash)
+    with pytest.raises(IntegrityBreak) as e:
+        verify_batch("acme", first + [reuse], last_seq=None, last_hash=None,
+                     last_ts_micros=None)
+    assert "contiguous" in str(e.value) and e.value.seq == 2
+    # And backwards from a stored cursor.
+    back = make_record(seq=3, ts_micros=200, prev_hash=b"\x01" * 32)
+    with pytest.raises(IntegrityBreak, match="contiguous"):
+        verify_batch("acme", [back], last_seq=7, last_hash=b"\x01" * 32, last_ts_micros=100)
+
+
 def test_a_hint_the_read_cannot_see_is_a_stale_read_not_a_break():
     """Stale is not tampering, and must not be treated as one.
 
