@@ -194,6 +194,13 @@ CASES = [
     Case("A44", SRC + "api.py", "def verify_audit(tenant: str | None = Depends(tenant_param),",
          "def verify_audit(tenant: str | None = Query(default=None),",
          [T + "test_tenant_name_rule.py"], "one route skips the tenant rule"),
+    Case("A45", SRC + "cursors.py", "                if column not in present:\n",
+         "                if True:\n",
+         [T + "test_cursor_schema_lock.py"],
+         "cursor migrations re-run (and lock the table) on every reconnect"),
+    Case("A46", SRC + "cursors.py", "            if not cur.fetchone()[0]:\n                cur.execute(DDL)\n",
+         "            cur.fetchone()\n            if False:\n                cur.execute(DDL)\n",
+         [T + "test_cursor_schema_lock.py"], "a missing cursor table is never created"),
 ]
 
 
