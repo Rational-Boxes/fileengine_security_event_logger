@@ -139,6 +139,10 @@ def main():
         # If a record still exists after this run, it did not come from either.
         "FILEENGINE_AUDIT_ENABLED": "false",
         "FILEENGINE_EVENTS_ENABLED": "false",
+        # The role write RPCs refuse by default: membership lives in the
+        # directory. This harness exercises their accountability records, which
+        # exist only in the directory-less mode that lets them write the table.
+        "FILEENGINE_ROLE_TABLE_WRITES": "true",
         # Point Redis at a closed port for good measure, so any code path that
         # tried to reach it would fail loudly rather than quietly succeed.
         "FILEENGINE_REDIS_PORT": str(free_port()),
