@@ -170,17 +170,22 @@ class AccountabilityPoller:
             if asserted:
                 # Hint-driven: drain exactly the named tenants, asserting the
                 # seq each hint promised.
+                # One transaction per chain, as in drain_all (see there).
                 for tenant, seq in asserted.items():
                     key = None if tenant == GLOBAL_CHAIN_KEY else tenant
                     try:
                         drained += self.puller.drain(conn, key, self._heads,
-                                                     asserted_seq=seq)
+                                                     asserted_seq=seq,
+                                                     page_commit=conn.commit)
+                        conn.commit()
                     except StaleRead:
                         # Not an error worth failing the pass over: come back on
                         # the next tick without advancing.
                         conn.rollback()
+                        self._heads = {}
                     except IntegrityBreak:
                         conn.rollback()
+                        self._heads = {}
             else:
                 drained += self.puller.drain_all(conn, self._heads)
             conn.commit()

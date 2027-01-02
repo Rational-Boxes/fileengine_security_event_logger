@@ -133,8 +133,16 @@ class AccountabilityPuller:
     # -- one tenant ---------------------------------------------------------
 
     def drain(self, conn, tenant: str | None, heads: dict,
-              asserted_seq: int | None = None) -> int:
-        """Drain a tenant's chain to current on ``conn``. Does NOT commit.
+              asserted_seq: int | None = None, page_commit=None) -> int:
+        """Drain a tenant's chain to current on ``conn``. Does NOT commit —
+        unless ``page_commit`` is given, in which case each page is staged with
+        its cursor and committed through it before the next page is read.
+
+        The poller passes one; the consumer must not. The consumer records a
+        queue event in the SAME transaction as the core records that precede it
+        (§4.3.3), so its drain has to stay atomic. The poller has no such
+        event: committing per page keeps a backlog from holding the chain's
+        locks across every slow read of the core.
 
         ``tenant`` is None for the global lifecycle chain. Returns the number of
         records appended. The caller commits and only then advances the cursor,
@@ -204,6 +212,9 @@ class AccountabilityPuller:
                 for rec in records:
                     if rec.action == "tenant.delete" and rec.global_tenant:
                         self._forget_tenant(conn, rec.global_tenant)
+                if page_commit is not None:
+                    self.cursors.stage(conn, key, state)
+                    page_commit()
 
             asserted_seq = None      # satisfied by the first page
             pages += 1
@@ -265,25 +276,49 @@ class AccountabilityPuller:
     # -- every tenant -------------------------------------------------------
 
     def drain_all(self, conn, heads: dict) -> int:
-        """Drain the global chain and every registered tenant.
+        """Drain the global chain and every registered tenant, COMMITTING EACH.
 
         The global chain goes FIRST: it carries tenant deletions, and acting on
         one before draining a tenant we are about to forget avoids re-creating
         that tenant's cursor moments after dropping it.
+
+        One transaction per chain, not per pass. A drain takes the chain's
+        append lock, its cursor row and — on a new day — a lock on the partition
+        parent, all held until commit. Committed once at the end of a pass, they
+        were held while the poller waited on the core for every later tenant:
+        after a core restart (~2 s per tenant on first contact) that was ten
+        minutes of the consumer unable to record anything (measured 2027-01-02).
+        Per chain, each is held for that chain's own drain only. Each commit
+        still makes a chain's rows and its cursor durable together, which is the
+        at-least-once guarantee; nothing depends on chains committing as one.
         """
         total = 0
-        for tenant in [None] + self.list_tenants(conn):
+        tenants = self.list_tenants(conn)
+        conn.commit()          # end the listing's transaction before the first read
+        for tenant in [None] + tenants:
             try:
-                total += self.drain(conn, tenant, heads)
+                total += self.drain(conn, tenant, heads, page_commit=conn.commit)
+                conn.commit()
             except (IntegrityBreak, StaleRead):
                 # Per-tenant isolation applies to failures too: one tenant's
                 # alarm must not stop every other tenant's history being
                 # recorded.
+                self._rollback(conn, heads)
                 continue
             except Exception:
                 log.exception("accountability drain failed for tenant %r", tenant)
+                self._rollback(conn, heads)
                 continue
         return total
+
+    @staticmethod
+    def _rollback(conn, heads: dict) -> None:
+        """Undo one chain's partial work. The cached chain heads may include rows
+        that just rolled back, so they go too; the next write reseeds them."""
+        try:
+            conn.rollback()
+        finally:
+            heads.clear()
 
     def list_tenants(self, conn) -> list:
         with conn.cursor() as cur:
