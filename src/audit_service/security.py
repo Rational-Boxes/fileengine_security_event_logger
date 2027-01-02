@@ -25,8 +25,11 @@ AUDIT_READ-gated security API.
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
 import json
 import logging
+
+import psycopg
 
 from .engine import Incident, IncidentStore
 from .rules import Rule, default_rules, normalise_definition
@@ -293,6 +296,27 @@ class RulesStore:
             ensure_tables(self._conn)
         return self._conn
 
+    @contextmanager
+    def _read(self):
+        """A cursor for a read that ends its own transaction.
+
+        The connection is not autocommit, so a bare SELECT opens a transaction
+        that nothing closed: the rules engine sat "idle in transaction" for the
+        life of the process (9 h measured on dev, 2027-01-02), holding ACCESS
+        SHARE on security_rules, which blocks any DDL on it. A read that OPENED
+        the transaction closes it; one inside a caller's transaction leaves it.
+        """
+        conn = self._c()
+        idle = psycopg.pq.TransactionStatus.IDLE
+        info = getattr(conn, "info", None)    # absent on test doubles
+        opened = info is not None and info.transaction_status == idle
+        try:
+            with conn.cursor() as cur:
+                yield cur
+        finally:
+            if opened and conn.info.transaction_status != idle:
+                conn.rollback()      # a read has nothing to keep
+
     def close(self) -> None:
         try:
             if self._conn is not None:
@@ -303,7 +327,7 @@ class RulesStore:
 
     def list_rules(self, tenant: str) -> list[dict]:
         """Raw rows for a specific tenant scope (use '*' for the global defaults)."""
-        with self._c().cursor() as cur:
+        with self._read() as cur:
             cur.execute("SELECT rule_id, definition, enabled, updated_at "
                         "FROM public.security_rules WHERE tenant = %s ORDER BY rule_id", (tenant,))
             return [{"rule_id": rid, "definition": d, "enabled": en, "updated_at": ua.isoformat()}
@@ -314,7 +338,7 @@ class RulesStore:
         tenant's own rows with the same rule_id; disabled rules dropped."""
         scopes = [GLOBAL] if tenant is None else [GLOBAL, tenant]
         merged: dict[str, tuple[int, dict, bool]] = {}   # rule_id -> (rank, definition, enabled)
-        with self._c().cursor() as cur:
+        with self._read() as cur:
             cur.execute("SELECT tenant, rule_id, definition, enabled FROM public.security_rules "
                         "WHERE tenant = ANY(%s)", (scopes,))
             for t, rid, definition, enabled in cur.fetchall():
@@ -342,7 +366,7 @@ class RulesStore:
         """
         scopes = [GLOBAL] if tenant is None else [GLOBAL, tenant]
         rows: dict[str, dict] = {}
-        with self._c().cursor() as cur:
+        with self._read() as cur:
             cur.execute("SELECT tenant, rule_id, definition, enabled FROM public.security_rules "
                         "WHERE tenant = ANY(%s)", (scopes,))
             for t, rid, definition, enabled in cur.fetchall():
@@ -363,7 +387,7 @@ class RulesStore:
         return out
 
     def has_rule(self, tenant: str, rule_id: str) -> bool:
-        with self._c().cursor() as cur:
+        with self._read() as cur:
             cur.execute("SELECT 1 FROM public.security_rules WHERE tenant = %s AND rule_id = %s",
                         (tenant, rule_id))
             return cur.fetchone() is not None

@@ -154,12 +154,28 @@ class CursorStore:
         Called on every clean pass. A pass that RAISED must not reach here — an
         erroring drain is not a healthy drain, and letting it touch the
         heartbeat would hide exactly the condition the heartbeat exists to show.
+
+        NEVER WAITS. It is a heartbeat, not a guard: appends are serialized by
+        the chain lock and duplicates absorbed by ``UNIQUE (event_id, ts)``, so
+        nothing depends on this row lock. If another drainer holds the row it is
+        mid-drain and will touch it itself. Waiting here is what stopped the
+        consumer recording anything while the poller held the global row
+        (2027-01-02): the upsert queued behind it until the statement timeout.
         """
         with conn.cursor() as cur:
+            # Update when the row is free (or ours); skip when another drainer holds it.
+            cur.execute(
+                "UPDATE accountability_cursor SET last_polled_at = now() "
+                "WHERE tenant = (SELECT tenant FROM accountability_cursor "
+                "                 WHERE tenant = %s FOR UPDATE SKIP LOCKED)",
+                (tenant,))
+            if cur.rowcount:
+                return
+            # No row we could take: create it if it does not exist. DO NOTHING
+            # does not wait on a committed row, however it is locked.
             cur.execute(
                 "INSERT INTO accountability_cursor (tenant, last_polled_at) "
-                "VALUES (%s, now()) "
-                "ON CONFLICT (tenant) DO UPDATE SET last_polled_at = now()",
+                "VALUES (%s, now()) ON CONFLICT (tenant) DO NOTHING",
                 (tenant,))
 
     def reset(self, conn, tenant: str) -> None:
